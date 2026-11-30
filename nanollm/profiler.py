@@ -102,3 +102,29 @@ class CudaModuleProfiler:
             label: sum(start.elapsed_time(end) for start, end in pairs)
             for label, pairs in self.events.items()
         }
+
+
+class CudaModuleRanges:
+    """Label eager forward launches without inserting CUDA timing events."""
+
+    def __init__(self, modules):
+        self.handles = []
+        for module, label in modules:
+            self.handles.append(module.register_forward_pre_hook(self._push(label)))
+            self.handles.append(module.register_forward_hook(self._pop, always_call=True))
+
+    @staticmethod
+    def _push(label):
+        def pre_hook(module, args):
+            torch.cuda.nvtx.range_push(label)
+
+        return pre_hook
+
+    @staticmethod
+    def _pop(module, args, output):
+        torch.cuda.nvtx.range_pop()
+
+    def close(self):
+        for handle in self.handles:
+            handle.remove()
+        self.handles.clear()

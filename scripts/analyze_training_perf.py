@@ -2,11 +2,15 @@
 
 import argparse
 import json
+import sqlite3
+import subprocess
 from collections import defaultdict
 from html import escape
 from math import ceil
 from pathlib import Path
 from urllib.parse import quote
+
+from nanollm.nsight_report import analyze_capture
 
 
 def read_run(directory):
@@ -154,6 +158,120 @@ def failure_details(directory, failures):
     return "".join(details) or "<p>No out-of-memory failures were recorded.</p>"
 
 
+def render_kernel_breakdown(result):
+    if not result.kernels:
+        return "<p>The capture contains no completed CUDA kernels.</p>"
+    total = sum(group.total_ns for group in result.phases.values())
+    ordered_phases = sorted(result.phases.items(), key=lambda entry: entry[1].total_ns, reverse=True)
+    phases = [
+        (phase, f"{times.count:,}", format_number(times.total_ns / 1e6, 2),
+         f"{100 * times.total_ns / total:.1f}%")
+        for phase, times in ordered_phases
+    ]
+    top_by_component = {}
+    top_kernels = []
+    ordered_kernels = sorted(result.kernels.items(), key=lambda entry: entry[1].total_ns, reverse=True)
+    for (phase, component, source, name), times in ordered_kernels:
+        top_by_component.setdefault((phase, component, source), name)
+        if len(top_kernels) < 15:
+            top_kernels.append((
+                phase, component, name, f"{times.count:,}", format_number(times.total_ns / 1e6, 2),
+                format_number(times.total_ns / times.count / 1e3, 1), format_number(times.max_ns / 1e3, 1),
+            ))
+    components = [
+        (phase, component, source, f"{times.count:,}", format_number(times.total_ns / 1e6, 2),
+         f"{100 * times.total_ns / result.phases[phase].total_ns:.1f}%", top_by_component[phase, component, source])
+        for (phase, component, source), times in sorted(
+            result.components.items(), key=lambda entry: (entry[0][0], -entry[1].total_ns),
+        )
+    ]
+    devices = []
+    for device, times in sorted(result.devices.items()):
+        span = times.end_ns - times.first_ns
+        devices.append((
+            device, format_number(span / 1e6, 2), format_number(times.active_ns / 1e6, 2),
+            f"{100 * times.active_ns / span:.1f}%",
+        ))
+    covered_steps = {step for step, _ in result.steps}
+    covered_ranks = {rank for _, rank in result.steps}
+    step_label = "step" if len(covered_steps) == 1 else "steps"
+    rank_label = "rank" if len(covered_ranks) == 1 else "ranks"
+    coverage = (
+        f"Correlated launches from {len(covered_steps):,} training {step_label} "
+        f"across {len(covered_ranks):,} {rank_label}."
+        if covered_steps else "No kernel launches correlated to training step markers."
+    )
+    waits = [
+        (phase, component, name, f"{times.count:,}", format_number(times.total_ns / 1e6, 2),
+         format_number(times.max_ns / 1e3, 1))
+        for (phase, component, name), times in sorted(
+            result.host_waits.items(), key=lambda entry: entry[1].total_ns, reverse=True,
+        )[:10]
+    ]
+    return (
+        f"<p>{coverage} Kernel time is summed across launches and devices. Concurrent launches can overlap.</p>"
+        "<h4>Kernel time by phase</h4>"
+        + table(("Phase", "Launches", "GPU ms", "Share of traced kernel time"), phases)
+        + "<h4>Model breakdown</h4>"
+        "<p>Names give hints for distinctive kernels. NVTX ranges provide stronger evidence. "
+        "Inductor fusions and generic GEMMs can remain unattributed.</p>"
+        + (table(("Phase", "Component", "Attribution", "Launches", "GPU ms", "Share of phase", "Top kernel"), components)
+           if components else "<p>No kernels correlated to forward or backward ranges.</p>")
+        + "<h4>Top kernels by total GPU time</h4>"
+        + table(("Phase", "Component", "Kernel", "Launches", "GPU ms", "Mean µs", "Max µs"), top_kernels)
+        + ("<h4>Host synchronization and blocking copies</h4>"
+           "<p>CUDA API durations measure host time. Check the GPU timeline for idle gaps.</p>"
+           + table(("Phase", "Component", "CUDA API", "Calls", "Host ms", "Max µs"), waits) if waits else "")
+        + "<h4>Kernel activity by device</h4>"
+        "<p>Active time merges overlapping kernels per device over the span from the first kernel to the last. "
+        "Copy activity is outside this kernel statistic.</p>"
+        + table(("Device ID", "Kernel span ms", "Active kernel ms", "Active share"), devices)
+    )
+
+
+def render_traces(directory):
+    reports = {path.stem: path for path in sorted(directory.glob("*.nsys-rep"))}
+    exports = {path.stem: path for path in sorted(directory.glob("*.sqlite"))}
+    sections = []
+    for name in sorted(reports.keys() | exports.keys()):
+        source = exports.get(name) or reports[name]
+        try:
+            analysis = render_kernel_breakdown(analyze_capture(source))
+        except (OSError, ValueError, sqlite3.Error, subprocess.SubprocessError) as error:
+            message = getattr(error, "stderr", None) or str(error)
+            if isinstance(message, bytes):
+                message = message.decode(errors="replace")
+            analysis = f"<p>Kernel analysis unavailable. {escape(message.strip()[:600])}</p>"
+        report = reports.get(name)
+        link = f"<p><a href='{quote(report.name)}'>{escape(report.name)}</a></p>" if report else ""
+        sections.append(f"<h3>{escape(source.name)}</h3>{link}{analysis}")
+    return "".join(sections)
+
+
+def representative_steps(steps, start):
+    updates = []
+    traced = []
+    for step, ranks in steps.items():
+        if not any(row["tokens"] for row in ranks.values()):
+            continue
+        latency = max(row["update_ms"] for row in ranks.values())
+        if any(row["captured"] for row in ranks.values()):
+            traced.append((latency, step))
+        elif step >= start:
+            updates.append((latency, step))
+    selected = defaultdict(list)
+    for entries, reason in ((updates, "Median update"), (traced, "Median captured update")):
+        if entries:
+            entries.sort()
+            selected[entries[ceil(len(entries) / 2) - 1][1]].append(reason)
+    if updates:
+        selected[updates[-1][1]].append("Slowest steady-state update")
+    if steps:
+        slow_loop = max(steps, key=lambda step: max(row["loop_ms"] for row in steps[step].values()))
+        selected[slow_loop].append("Slowest overall loop step")
+    return selected
+
+
 def render_report(directory, baseline, warmup_steps):
     run, metadata, all_steps, failures = read_run(directory)
     steps = complete_steps(run, all_steps)
@@ -185,36 +303,32 @@ def render_report(directory, baseline, warmup_steps):
             ))
 
     phase_totals = defaultdict(lambda: defaultdict(float))
-    latencies = {}
-    for step, ranks in steps.items():
-        latencies[step] = max(row["loop_ms"] for row in ranks.values())
+    phase_observations = defaultdict(list)
+    for ranks in steps.values():
+        per_step = {}
         for rank, row in ranks.items():
             for phase, duration in row["phase_wall_ms"].items():
                 phase_totals[phase][rank] += duration
+                per_step[phase] = max(duration, per_step.get(phase, 0))
+        for phase, duration in per_step.items():
+            phase_observations[phase].append(duration)
     phases = sorted(
         ((phase, max(totals, key=totals.get), max(totals.values())) for phase, totals in phase_totals.items()),
         key=lambda row: row[2],
         reverse=True,
     )
-    captures = [step for step, rows in steps.items() if any(row["captured"] for row in rows.values())]
-    slow_steps = sorted(latencies, key=latencies.get, reverse=True)[:12]
-    # Draw one maximum per bucket so multi-hour runs still show spikes.
-    ordered = list(latencies)
-    bucket_size = max(1, ceil(len(ordered) / 100))
-    buckets = [
-        max(ordered[index:index + bucket_size], key=latencies.get)
-        for index in range(0, len(ordered), bucket_size)
-    ]
-    scale = max(latencies.values(), default=1) or 1
-    bars = "".join(
-        f"<a href='#step-{step}' title='Step {step}: {latencies[step]:,.1f} ms' "
-        f"aria-label='Step {step}, {latencies[step]:,.1f} milliseconds' "
-        f"style='--height:{max(2, 100 * latencies[step] / scale):.3f}%'></a>"
-        for step in buckets
-    )
+    phase_rows = []
+    for phase, rank, cumulative_ms in phases:
+        durations = sorted(phase_observations[phase])
+        count = len(durations)
+        phase_rows.append((
+            phase, count, format_number(durations[ceil(count * 0.50) - 1]),
+            format_number(durations[ceil(count * 0.95) - 1]), rank, format_number(cumulative_ms / 1000, 2),
+        ))
+    captures = {step for step, rows in all_steps.items() if any(row["captured"] for row in rows.values())}
     details = []
-    detail_steps = dict.fromkeys(slow_steps + captures + buckets)
-    for step in detail_steps:
+    detail_steps = representative_steps(steps, run["start_step"] + warmup_steps)
+    for step, reasons in detail_steps.items():
         ranks = steps[step]
         slowest = max(ranks, key=lambda rank: ranks[rank]["loop_ms"])
         phase_names = sorted({phase for row in ranks.values() for phase in row["phase_wall_ms"]})
@@ -232,8 +346,9 @@ def render_report(directory, baseline, warmup_steps):
             rank_rows,
         )
         details.append(
-            f"<details id='step-{step}'><summary>Step {step} · {latencies[step]:,.1f} ms · "
-            f"slowest rank {slowest}</summary>{trace}{rank_table}{memory_table(ranks)}</details>"
+            f"<details id='step-{step}'><summary>{' / '.join(reasons)} · step {step} · "
+            f"{ranks[slowest]['loop_ms']:,.1f} ms loop · rank {slowest}</summary>"
+            f"{trace}{rank_table}{memory_table(ranks)}</details>"
         )
 
     expected = run["end_step"] - run["start_step"] + 1
@@ -246,16 +361,13 @@ def render_report(directory, baseline, warmup_steps):
         elapsed = max(row["elapsed_ms"] for row in last.values())
         if elapsed:
             loop_rate = run["total_batch_size"] * (expected - 1) / (elapsed / 1000)
-    traces = sorted(directory.glob("*.nsys-rep"))
-    trace_links = "".join(f"<li><a href='{quote(path.name)}'>{escape(path.name)}</a></li>" for path in traces)
-    if trace_links:
-        trace_content = f"<p>Open the capture in Nsight Systems and search for the NVTX label shown on a captured step.</p><ul>{trace_links}</ul>"
-    elif captures or any(row.get("captured") for _, row in failures):
-        trace_content = "<p>Captured steps were marked. Place the .nsys-rep in this directory and regenerate the report.</p>"
-    else:
-        trace_content = "<p>No capture was recorded.</p>"
-    if captures:
-        trace_content += "<p>Captured steps: " + " · ".join(f"<a href='#step-{step}'>{step}</a>" for step in captures) + "</p>"
+    trace_content = render_traces(directory)
+    if not trace_content:
+        trace_content = (
+            "<p>Place the .nsys-rep or its SQLite export here and regenerate the report.</p>"
+            if captures or any(row.get("captured") for _, row in failures)
+            else "<p>No Nsight capture is available in this directory.</p>"
+        )
     rank_info = table(
         ("Rank", "Host", "Device", "Hardware"),
         [(rank, row.get("host", "—"), row["device"], row["device_name"]) for rank, row in sorted(metadata.items())],
@@ -275,16 +387,20 @@ section {{ margin-block: 2rem; }}
 .table, pre {{ overflow: auto; }}
 table {{ border-collapse: collapse; width: 100%; text-align: left; font-variant-numeric: tabular-nums; }}
 th, td {{ padding: .45rem .65rem; border-bottom: 1px solid GrayText; white-space: nowrap; }}
-.chart {{ height: 9rem; display: flex; gap: 2px; align-items: end; border-bottom: 1px solid GrayText; }}
-.chart a {{ flex: 1; align-content: end; height: 100%; }}
-.chart a::after {{ content: ""; background: LinkText; height: var(--height); display: block; }}
-.chart a:hover::after, .chart a:focus::after {{ background: Highlight; }}
 summary {{ cursor: pointer; padding-block: .35rem; }}
 :target {{ outline: 2px solid Highlight; outline-offset: 2px; }}
+td {{ white-space: normal; overflow-wrap: anywhere; min-width: 5ch; }}
 </style>
 <h1>Base training performance</h1>
 <p>{escape(coverage)} Training loop throughput was <strong>{format_number(loop_rate, 0)} tokens/s</strong>,
 including periodic work and any capture overhead.</p>
+<section>
+<h2>Steady-state optimizer updates</h2>
+<p>Uses the longest update per step across ranks and excludes the first {warmup_steps} updates and any captured steps.
+A baseline comparison uses the same completed step numbers on both runs.</p>
+{table(("Run", "Updates", "p50 ms", "p95 ms", "Tokens/s"), overview)}
+</section>
+<section id="traces"><h2>Nsight Systems kernel analysis</h2>{trace_content}</section>
 <section>
 <h2>GPU memory by rank</h2>
 <p>Device free memory is sampled at step start, before the training update, at step end, and on a recorded OOM.
@@ -294,34 +410,16 @@ The lowest sampled free value can miss a dip between samples.</p>
 </section>
 <section><h2>CUDA out-of-memory failures</h2>{failure_details(directory, failures)}</section>
 <section>
-<h2>Steady-state optimizer updates</h2>
-<p>Uses the longest update per step across ranks and excludes the first {warmup_steps} updates and any captured steps.
-A baseline comparison uses the same completed step numbers on both runs.</p>
-{table(("Run", "Updates", "p50 ms", "p95 ms", "Tokens/s"), overview)}
+<h2>Periodic work</h2>
+<p>Percentiles use the slowest rank per occurrence. Wall time includes waits.</p>
+{table(("Phase", "Occurrences", "p50 ms", "p95 ms", "Rank with most time", "Cumulative seconds on that rank"), phase_rows)}
 </section>
 <section>
-<h2>Loop latency by step</h2>
-<p>Select a bar for rank details. Each bar shows the slowest step in its group of up to {bucket_size} loop steps.</p>
-<div class="chart">{bars}</div>
-<h3>Slowest, captured, and chart steps</h3>
-<p>Loop time includes periodic work and logging. Update time covers the existing synchronized optimizer update interval.</p>
+<h2>Representative steps</h2>
+<p>Loop time includes periodic work and logging. Update time covers the synchronized training update.</p>
 {"".join(details)}
 </section>
-<section>
-<h2>Periodic work</h2>
-<p>Wall time includes waits. Each row shows the rank with the most cumulative time in that phase.</p>
-{table(("Phase", "Rank", "Wall seconds"), [(phase, rank, format_number(ms / 1000, 2)) for phase, rank, ms in phases])}
-</section>
-<section id="traces"><h2>Nsight Systems capture</h2>{trace_content}</section>
 <section><h2>Run configuration</h2>{rank_info}<details><summary>Metadata</summary><pre>{config_text}</pre></details></section>
-<script>
-function openStep() {{
-  const selected = document.getElementById(location.hash.slice(1));
-  if (selected?.tagName === "DETAILS") selected.open = true;
-}}
-window.addEventListener("hashchange", openStep);
-openStep();
-</script>
 </html>
 """
 

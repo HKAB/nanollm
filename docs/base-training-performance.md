@@ -51,7 +51,20 @@ python -m scripts.analyze_training_perf "$capture_dir" \
   --baseline "$baseline_dir" --warmup-steps 10
 ```
 
-Open `report.html` in a browser. The report shows loop throughput, p50 and p95 update latency, a clickable latency chart, per-rank details, and cumulative periodic phase time. The baseline comparison uses matching completed untraced steps on both runs. Use both runs' configuration panels to check comparability. Loop throughput covers the training loop through final evaluation and checkpointing, excluding setup and teardown.
+Open `report.html` in a browser. The report shows loop throughput, p50 and p95 update and periodic-phase latency, and per-rank memory extremes. It keeps at most four step drill-downs for the median update, median captured update, slowest steady-state update, and slowest overall loop step. OOM details are available independently of those examples. Baseline comparisons use matching completed untraced steps. Loop throughput covers the training loop through final evaluation and checkpointing, excluding setup and teardown.
+
+## Find expensive model components
+
+Place the `.nsys-rep` beside the rank JSONL files before running the analyzer. If the analyzer host has `nsys`, it makes a temporary SQLite export automatically. You can also export the capture on the training host and put the matching `.sqlite` beside the rank files. The analyzer can read the export without `nsys` installed.
+
+```bash
+nsys export --type sqlite --output "$capture_dir/base-train.sqlite" "$capture_dir/base-train.nsys-rep"
+python -m scripts.analyze_training_perf "$capture_dir"
+```
+
+Start with a short warm capture using your normal compile settings. The report ranks CUDA kernels by total GPU time, shows launch count and mean and maximum duration, and groups kernels by forward, backward, optimizer, and other phases. It also shows each captured device's kernel-active time with overlaps merged and the longest host synchronization and blocking-copy calls. Kernel totals can overlap across streams and devices. Use the Nsight timeline to confirm whether a hot kernel or host call delays the step. [Nsight Systems SQLite schema and analysis](https://docs.nvidia.com/nsight-systems/AnalysisGuide/)
+
+Qwen and Qwen-Ma captures label the fused Liger loss at its existing compiler boundary. For a separate diagnostic capture with `--no-compile`, the forward pass also labels the embedding, Gated DeltaNet, full attention, and MLP. Distinctive kernel names can provide component hints in compiled captures and backward. The report shows the attribution source and keeps ambiguous kernels unattributed. Compare performance changes against runs with your normal compile settings.
 
 ## Investigate GPU memory
 

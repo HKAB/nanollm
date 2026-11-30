@@ -3,6 +3,7 @@ Qwen3.5 Model implementation
 Ported from model.ipynb with nanochat optimizations (COMPUTE_DTYPE, FlashAttention3, Linear casting).
 """
 
+from contextlib import nullcontext
 from dataclasses import dataclass
 
 import torch
@@ -658,6 +659,7 @@ class Qwen3_5Model(nn.Module):
         self.logit_softcap = 0.0  # set via model.logit_softcap = N after load
         self.linear_cross_entropy_backend = "torch"
         self.liger_linear_cross_entropy = None
+        self.trace_fused_loss = False
 
         if COMPUTE_DTYPE != torch.float16:
             self.transformer.wte.to(dtype=COMPUTE_DTYPE)
@@ -1014,7 +1016,17 @@ class Qwen3_5Model(nn.Module):
     @torch.compiler.disable
     def _fused_linear_cross_entropy(self, head_weight, hidden_states, targets, reduction):
         # Liger reads the valid-token count with Tensor.item() inside its fused op.
-        return self.liger_linear_cross_entropy[reduction](head_weight, hidden_states, targets)
+        with torch.cuda.nvtx.range("model/liger_loss") if self.trace_fused_loss else nullcontext():
+            return self.liger_linear_cross_entropy[reduction](head_weight, hidden_states, targets)
+
+    def profiling_modules(self):
+        yield self.transformer.wte, "model/embedding"
+        for block in self.transformer.h:
+            if block.layer_type == "full_attention":
+                yield block.self_attn, "model/full_attention"
+            else:
+                yield block.linear_attn, "model/gated_deltanet"
+            yield block.mlp, "model/mlp"
 
     def project_logits(self, hidden_states):
         """Apply the model-specific output transformation."""

@@ -67,8 +67,8 @@ from nanovllm import EngineConfig, LLMEngine, SamplingParams
 from nanollm.report import get_report
 from nanollm.flash_attention import HAS_FA3
 from nanollm.loss_eval import evaluate_loss
-from nanollm.models.qwen import Linear
-from nanollm.profiler import CudaModuleProfiler
+from nanollm.models.qwen import Linear, Qwen3_5Model
+from nanollm.profiler import CudaModuleProfiler, CudaModuleRanges
 from nanollm.training_perf import TrainingPerfRecorder
 from nanollm.tokenizer import get_tokenizer
 from nanollm.cuda_memory import reclaim_cuda_cache
@@ -622,6 +622,7 @@ def run_samples():
 
 
 # Go!
+module_ranges = None
 while True:
     last_step = step == num_iterations # loop runs num_iterations+1 times so that we can eval/save at the end
     flops_so_far = num_flops_per_token * total_batch_size * step
@@ -633,6 +634,10 @@ while True:
         if ddp:
             dist.barrier()
         trace_range = torch.cuda.nvtx.range
+        if isinstance(orig_model, Qwen3_5Model):
+            orig_model.trace_fused_loss = True
+            if args.no_compile:
+                module_ranges = CudaModuleRanges(orig_model.profiling_modules())
     if captured:
         torch.cuda.nvtx.range_push(f"train/step {step} rank {ddp_rank}")
     if perf:
@@ -930,6 +935,10 @@ while True:
         torch.cuda.nvtx.range_pop()
         if step == profile_stop:
             trace_range = nullcontext
+            if isinstance(orig_model, Qwen3_5Model):
+                orig_model.trace_fused_loss = False
+            if module_ranges:
+                module_ranges.close()
             # Keep collection open until the last marked step has finished on all ranks.
             if ddp:
                 dist.barrier()

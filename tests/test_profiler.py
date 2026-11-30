@@ -2,7 +2,7 @@ import pytest
 import torch
 
 import nanollm.profiler as profiler_module
-from nanollm.profiler import CudaModuleProfiler
+from nanollm.profiler import CudaModuleProfiler, CudaModuleRanges
 
 
 class TinyModel(torch.nn.Module):
@@ -65,3 +65,19 @@ def test_cuda_module_profiler_rejects_overlapping_modules():
             TinyModel(),
             ["block=blocks.0", "linear=blocks.0.0"],
         )
+
+
+def test_module_ranges_close_on_failed_forward_and_remove_hooks(monkeypatch):
+    calls = []
+    monkeypatch.setattr(torch.cuda.nvtx, "range_push", calls.append)
+    monkeypatch.setattr(torch.cuda.nvtx, "range_pop", lambda: calls.append("pop"))
+    module = torch.nn.Linear(2, 2)
+    ranges = CudaModuleRanges([(module, "model/mlp")])
+
+    with pytest.raises(RuntimeError, match="mat1 and mat2 shapes"):
+        module(torch.ones(1, 3))
+    assert calls == ["model/mlp", "pop"]
+
+    ranges.close()
+    module(torch.ones(1, 2))
+    assert calls == ["model/mlp", "pop"]
