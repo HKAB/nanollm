@@ -30,7 +30,7 @@ capture_dir="$cache_root/base_checkpoints/perf-capture/perf/step-000000"
 mkdir -p "$capture_dir"
 nsys profile --trace=cuda,nvtx,osrt --sample=none --cpuctxsw=none \
   --capture-range=nvtx --nvtx-capture=nanollm_capture \
-  --capture-range-end=stop --kill=none --discard-environment=true \
+  --capture-range-end=stop --kill=none \
   -e NSYS_NVTX_PROFILER_REGISTER_ONLY=0 \
   -o "$capture_dir/base-train" \
   python -m scripts.base_train \
@@ -38,6 +38,8 @@ nsys profile --trace=cuda,nvtx,osrt --sample=none --cpuctxsw=none \
   --model-tag perf-capture \
   --profile-start-step 20 --profile-steps 5
 ```
+
+Use the full path to `nsys` if it is outside `PATH`. To omit the target environment from the report, add `--discard-environment=true` when `nsys profile --help` lists it. Nsight Systems 2023.2 does not support that flag.
 
 For multiple local GPUs, replace `python -m scripts.base_train` with `torchrun --standalone --nproc-per-node=NUM_GPUS -m scripts.base_train`. Rank 0 opens the capture, and a barrier at each boundary keeps the marked window inside the capture for every rank. Those barriers can affect timing near the edges. On supported Nsight Systems and NCCL versions, add `nccl` to `--trace` for detailed collective events. The CUDA trace already shows NCCL GPU kernels when NCCL launches them. See the [Nsight Systems User Guide](https://docs.nvidia.com/nsight-systems/UserGuide/).
 

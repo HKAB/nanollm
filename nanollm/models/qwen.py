@@ -656,6 +656,7 @@ class Qwen3_5Model(nn.Module):
         self.register_buffer("cos", cos, persistent=False)
         self.register_buffer("sin", sin, persistent=False)
         self.use_gradient_checkpointing = False
+        self.gradient_checkpointing_interval = 1
         self.logit_softcap = 0.0  # set via model.logit_softcap = N after load
         self.linear_cross_entropy_backend = "torch"
         self.liger_linear_cross_entropy = None
@@ -711,6 +712,12 @@ class Qwen3_5Model(nn.Module):
 
     def enable_gradient_checkpointing(self):
         self.use_gradient_checkpointing = True
+
+    def set_gradient_checkpointing_interval(self, interval):
+        """Checkpoint every Nth transformer block, starting at block zero."""
+        if isinstance(interval, bool) or not isinstance(interval, int) or interval < 1:
+            raise ValueError("gradient checkpointing interval must be a positive integer")
+        self.gradient_checkpointing_interval = interval
 
     def get_device(self):
         return self.transformer.wte.weight.device
@@ -953,8 +960,9 @@ class Qwen3_5Model(nn.Module):
 
         x = self.transformer.wte(idx).to(COMPUTE_DTYPE)
 
-        for block in self.transformer.h:
-            if self.use_gradient_checkpointing and self.training:
+        checkpoint_blocks = self.use_gradient_checkpointing and self.training and kv_cache is None
+        for layer_idx, block in enumerate(self.transformer.h):
+            if checkpoint_blocks and layer_idx % self.gradient_checkpointing_interval == 0:
                 x, _ = gradient_checkpoint(
                     block, x, None, cos_sin[0], cos_sin[1], T0, None, cu_seqlens, max_seqlen,
                     use_reentrant=False,

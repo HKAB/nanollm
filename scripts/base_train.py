@@ -111,7 +111,12 @@ parser.add_argument("--warmup-steps", type=int, default=100, help="number of ste
 parser.add_argument("--warmdown-ratio", type=float, default=0.2, help="ratio of iterations for LR warmdown")
 parser.add_argument("--final-lr-frac", type=float, default=0.1, help="final LR as fraction of initial LR")
 parser.add_argument("--gradient-checkpointing", action="store_true", help="recompute activations during backward to save memory (allows larger --device-batch-size)")
-parser.add_argument("--gradient-checkpointing-interval", type=int, default=1, help="Ling only: checkpoint every Nth MoE block; 1 checkpoints every block (default)")
+parser.add_argument(
+    "--gradient-checkpointing-interval", type=int, default=1,
+    help="with --gradient-checkpointing, 1 checkpoints every block (default); "
+         "larger values checkpoint every Nth transformer block for Qwen/Qwen-Ma "
+         "or every Nth MoE block for Ling/LingMa",
+)
 parser.add_argument("--moe-bias-update-rate", type=float, default=1e-3, help="loss-free MoE expert-bias update rate (Ling default: 1e-3; 0 disables)")
 parser.add_argument("--moe-backend", type=str, default="auto", choices=["auto", "torch", "transformer_engine"], help="Ling routed-expert backend (auto uses Transformer Engine on CUDA when installed)")
 parser.add_argument("--linear-cross-entropy-backend", type=str, default="auto", choices=["auto", "torch", "liger"], help="Qwen and Ling training loss backend (auto uses Liger on CUDA when installed, otherwise PyTorch)")
