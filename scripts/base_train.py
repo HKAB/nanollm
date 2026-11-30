@@ -18,7 +18,7 @@ import gc
 import json
 import math
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 
 import torch
 import torch.nn as nn
@@ -69,6 +69,7 @@ from nanollm.flash_attention import HAS_FA3
 from nanollm.loss_eval import evaluate_loss
 from nanollm.models.qwen import Linear
 from nanollm.profiler import CudaModuleProfiler
+from nanollm.training_perf import TrainingPerfRecorder
 from nanollm.tokenizer import get_tokenizer
 from nanollm.memory_preflight import check_cuda_memory, reclaim_cuda_cache
 from scripts.base_eval import check_core_memory, evaluate_core
@@ -116,6 +117,9 @@ parser.add_argument("--moe-backend", type=str, default="auto", choices=["auto", 
 parser.add_argument("--linear-cross-entropy-backend", type=str, default="auto", choices=["auto", "torch", "liger"], help="Qwen and Ling training loss backend (auto uses Liger on CUDA when installed, otherwise PyTorch)")
 parser.add_argument("--timing-every", type=int, default=0, help="print lightweight CUDA phase/component timings every N training steps (0 disables)")
 parser.add_argument("--profile-module", action="append", default=[], metavar="LABEL=GLOB", help="aggregate first-microbatch CUDA forward time by module name glob or type:ClassGlob; repeatable")
+parser.add_argument("--perf", action="store_true", help="write per-rank performance metrics under the model checkpoint directory")
+parser.add_argument("--profile-start-step", type=int, help="first zero-based optimizer step to capture with Nsight Systems")
+parser.add_argument("--profile-steps", type=int, default=5, help="number of consecutive steps to capture with --profile-start-step")
 parser.add_argument(
     "--memory-check-only", action="store_true",
     help="run one CUDA training update and check enabled eval/sampling workloads, then exit without saving",
@@ -156,6 +160,16 @@ user_config = vars(args).copy()  # for logging
 device_type = autodetect_device_type() if args.device_type == "" else args.device_type
 if args.memory_check_only and device_type != "cuda":
     parser.error("--memory-check-only requires CUDA")
+perf_enabled = args.perf or args.profile_start_step is not None
+if perf_enabled and args.memory_check_only:
+    parser.error("performance collection requires a training run")
+if args.profile_start_step is not None:
+    if device_type != "cuda":
+        parser.error("--profile-start-step requires CUDA")
+    if args.profile_start_step < 0 or args.profile_steps < 1:
+        parser.error("--profile-start-step must be non-negative and --profile-steps must be positive")
+    if os.environ.get("LOCAL_WORLD_SIZE", "1") != os.environ.get("WORLD_SIZE", "1"):
+        parser.error("Nsight capture supports single-node launches")
 ddp, ddp_rank, ddp_local_rank, ddp_world_size, device = compute_init(device_type)
 master_process = ddp_rank == 0 # this process will do logging, checkpointing etc.
 synchronize = torch.cuda.synchronize if device_type == "cuda" else lambda: None
@@ -478,10 +492,13 @@ if scaler is not None:
 dataloader_resume_state_dict = None if not resuming else meta_data["dataloader_state_dict"]
 
 print0(f"Pretokenized dataset root: {args.dataset_root}")
+trace_range = nullcontext
+
 train_loader = pretrain_loader_with_state(
     args.device_batch_size, args.max_seq_len, split="train",
     dataset_root=args.dataset_root, device=device,
     resume_state_dict=dataloader_resume_state_dict,
+    trace_range=lambda name: trace_range(name),
 )
 build_val_loader = lambda: pretrain_loader(
     args.device_batch_size, args.max_seq_len, split="val",
@@ -520,6 +537,41 @@ grad_accum_steps = total_batch_size // world_tokens_per_fwdbwd
 print0(f"Tokens / micro-batch / rank: {args.device_batch_size} x {args.max_seq_len} = {tokens_per_fwdbwd:,}")
 print0(f"Tokens / micro-batch: {world_tokens_per_fwdbwd:,}")
 print0(f"Total batch size {total_batch_size:,} => gradient accumulation steps: {grad_accum_steps}")
+
+profile_start = args.profile_start_step
+profile_stop = None
+if profile_start is not None:
+    profile_stop = profile_start + args.profile_steps
+    if not step <= profile_start < profile_stop <= num_iterations:
+        parser.error(f"capture must fit in optimizer steps [{step}, {num_iterations})")
+
+perf = None
+if perf_enabled:
+    perf_dir = os.path.join(checkpoint_dir, "perf", f"step-{step:06d}")
+    try:
+        perf = TrainingPerfRecorder(
+            perf_dir,
+            rank=ddp_rank,
+            metadata={
+                "world_size": ddp_world_size,
+                "device": str(device),
+                "device_name": torch.cuda.get_device_name(device) if device_type == "cuda" else device_type,
+                "torch_version": str(torch.__version__),
+                "cuda_version": torch.version.cuda,
+                "precision": str(COMPUTE_DTYPE),
+                "model_config": model_config_kwargs,
+                "grad_accum_steps": grad_accum_steps,
+                "total_batch_size": total_batch_size,
+                "start_step": step,
+                "end_step": num_iterations,
+                "profile_stop_step": profile_stop,
+                "config": user_config,
+            },
+        )
+    except FileExistsError:
+        parser.error(f"performance metrics already exist in {perf_dir}. Move that directory or use a different --model-tag.")
+    print0(f"Performance metrics will be written to {perf_dir}", flush=True)
+perf_phase = perf.phase if perf else nullcontext
 
 
 eval_steps = args.eval_tokens // world_tokens_per_fwdbwd
@@ -611,60 +663,75 @@ def run_memory_preflight():
 while True:
     last_step = step == num_iterations # loop runs num_iterations+1 times so that we can eval/save at the end
     flops_so_far = num_flops_per_token * total_batch_size * step
+    captured = profile_start is not None and profile_start <= step < profile_stop
+    if captured and step == profile_start:
+        if master_process:
+            torch.cuda.nvtx.range_push("nanollm_capture")
+        # Start collection before any rank enters the first marked step.
+        if ddp:
+            dist.barrier()
+        trace_range = torch.cuda.nvtx.range
+    if captured:
+        torch.cuda.nvtx.range_push(f"train/step {step} rank {ddp_rank}")
+    if perf:
+        perf.begin_step()
 
     # once in a while: evaluate the val loss (all ranks participate)
     if not args.memory_check_only and args.eval_every > 0 and (last_step or step % args.eval_every == 0):
-        val_loss = run_validation(eval_steps)
-        print0(f"Step {step:05d} | Validation loss: {val_loss:.6f}")
-        if val_loss < min_val_loss:
-            min_val_loss = val_loss
-        wandb_run.log({
-            "step": step,
-            "total_training_flops": flops_so_far,
-            "total_training_time": total_training_time,
-            "val/loss": val_loss,
-            "system/gpu_memory_allocated_gib": get_current_memory() / (1024**3),
-            "system/gpu_memory_peak_gib": get_max_memory() / (1024**3),
-        })
+        with perf_phase("validation"), trace_range("validation"):
+            val_loss = run_validation(eval_steps)
+            print0(f"Step {step:05d} | Validation loss: {val_loss:.6f}")
+            if val_loss < min_val_loss:
+                min_val_loss = val_loss
+            wandb_run.log({
+                "step": step,
+                "total_training_flops": flops_so_far,
+                "total_training_time": total_training_time,
+                "val/loss": val_loss,
+                "system/gpu_memory_allocated_gib": get_current_memory() / (1024**3),
+                "system/gpu_memory_peak_gib": get_max_memory() / (1024**3),
+            })
 
     # save checkpoint: at the end of the run, or every save_every steps, except at the first step or the resume step
     should_save = last_step or (
         step > 0 and step != args.resume_from_step and args.save_every > 0 and step % args.save_every == 0
     )
     if should_save and not args.memory_check_only:
-        save_checkpoint(
-            checkpoint_dir,
-            step,
-            orig_model.state_dict(), # model parameters
-            optimizer.state_dict(), # optimizer state
-            { # metadata saved as json
-                "step": step,
-                "val_loss": val_loss, # loss at last step
-                "model_config": model_config_kwargs,
-                "user_config": user_config, # inputs to the training script
-                "device_batch_size": args.device_batch_size,
-                "max_seq_len": args.max_seq_len,
-                "total_batch_size": total_batch_size,
-                "dataloader_state_dict": dataloader_state_dict,
-                "loop_state": { # all loop state (other than step) so that we can resume training
-                    "min_val_loss": min_val_loss,
-                    "smooth_train_loss": smooth_train_loss,
-                    "total_training_time": total_training_time,
+        with perf_phase("checkpoint"), trace_range("checkpoint"):
+            save_checkpoint(
+                checkpoint_dir,
+                step,
+                orig_model.state_dict(), # model parameters
+                optimizer.state_dict(), # optimizer state
+                { # metadata saved as json
+                    "step": step,
+                    "val_loss": val_loss, # loss at last step
+                    "model_config": model_config_kwargs,
+                    "user_config": user_config, # inputs to the training script
+                    "device_batch_size": args.device_batch_size,
+                    "max_seq_len": args.max_seq_len,
+                    "total_batch_size": total_batch_size,
+                    "dataloader_state_dict": dataloader_state_dict,
+                    "loop_state": { # all loop state (other than step) so that we can resume training
+                        "min_val_loss": min_val_loss,
+                        "smooth_train_loss": smooth_train_loss,
+                        "total_training_time": total_training_time,
+                    },
                 },
-            },
-            tokenizer=tokenizer,
-            rank=ddp_rank,
-        )
-        # Wait for all optimizer shards before removing older checkpoints.
-        if ddp:
-            dist.barrier()
-        if master_process:
-            prune_checkpoints(checkpoint_dir, args.max_checkpoints)
-        if ddp:
-            dist.barrier()
+                tokenizer=tokenizer,
+                rank=ddp_rank,
+            )
+            # Wait for all optimizer shards before removing older checkpoints.
+            if ddp:
+                dist.barrier()
+            if master_process:
+                prune_checkpoints(checkpoint_dir, args.max_checkpoints)
+            if ddp:
+                dist.barrier()
 
     if device_type == "cuda" and step == memory_check_step and (args.memory_check_only or not last_step):
-        run_memory_preflight()
+        with perf_phase("memory_preflight"), trace_range("memory_preflight"):
+            run_memory_preflight()
         if args.memory_check_only:
             wandb_run.finish()
             compute_cleanup()
@@ -675,48 +742,53 @@ while True:
     # disable FP8 for evaluation to use BF16 for more consistent/accurate results
     results = {}
     if args.core_metric_every > 0 and (last_step or (step > 0 and step % args.core_metric_every == 0)):
-        reclaim_cuda_cache(device)
-        model.eval()
-        with disable_fp8(orig_model):
-            results = evaluate_core(orig_model, tokenizer, device, max_per_task=args.core_metric_max_per_task)
-        print0(f"Step {step:05d} | CORE metric: {results['core_metric']:.4f}")
-        raw_core_logs = {
-            f"core/{task_name}/accuracy": value
-            for task_name, value in results["results"].items()
-        }
-        centered_core_logs = {
-            f"core/{task_name}/centered": value
-            for task_name, value in results["centered_results"].items()
-        }
-        wandb_run.log({
-            "step": step,
-            "total_training_flops": flops_so_far,
-            "core_metric": results["core_metric"],
-            **raw_core_logs,
-            **centered_core_logs,
-        })
-        model.train()
+        with perf_phase("core_eval"), trace_range("core_eval"):
+            reclaim_cuda_cache(device)
+            model.eval()
+            with disable_fp8(orig_model):
+                results = evaluate_core(orig_model, tokenizer, device, max_per_task=args.core_metric_max_per_task)
+            print0(f"Step {step:05d} | CORE metric: {results['core_metric']:.4f}")
+            raw_core_logs = {
+                f"core/{task_name}/accuracy": value
+                for task_name, value in results["results"].items()
+            }
+            centered_core_logs = {
+                f"core/{task_name}/centered": value
+                for task_name, value in results["centered_results"].items()
+            }
+            wandb_run.log({
+                "step": step,
+                "total_training_flops": flops_so_far,
+                "core_metric": results["core_metric"],
+                **raw_core_logs,
+                **centered_core_logs,
+            })
+            model.train()
 
     # Qualitative samples use the eager model and run after scheduled checkpoints.
     should_sample = args.sample_every > 0 and (
         last_step or (step > 0 and step % args.sample_every == 0)
     )
     if should_sample:
-        if master_process:
-            reclaim_cuda_cache(device)
-            run_samples()
-        if ddp:
-            dist.barrier()
+        with perf_phase("sampling"), trace_range("sampling"):
+            if master_process:
+                reclaim_cuda_cache(device)
+                run_samples()
+            if ddp:
+                dist.barrier()
 
     # termination conditions (TODO: possibly also add loss explosions etc.)
     if last_step:
+        if perf:
+            perf.end_step(step, tokens=0, update_ms=None, peak_allocated_bytes=get_max_memory(), captured=False)
         break
 
     # -------------------------------------------------------------------------
     # single training step
     # evaluate the gradient
-    synchronize()
-    t0 = time.time()
+    with trace_range("train/pre_update_sync"):
+        synchronize()
+    t0 = time.perf_counter()
     timing_enabled = (
         device_type == "cuda"
         and args.timing_every > 0
@@ -731,7 +803,8 @@ while True:
         if timing_enabled and micro_step == 0 and args.profile_module:
             component_timer = CudaModuleProfiler(orig_model, args.profile_module)
         phase_start = record_cuda_event() if timing_enabled else None
-        loss = model(x, y)
+        with trace_range("train/forward"):
+            loss = model(x, y)
         if timing_enabled:
             phase_end = record_cuda_event()
             timing_events["forward"].append((phase_start, phase_end))
@@ -740,15 +813,17 @@ while True:
         train_loss = loss.detach() # for logging
         loss = loss / grad_accum_steps # each .backward() is a grad sum => normalize loss here
         phase_start = record_cuda_event() if timing_enabled else None
-        if scaler is not None:
-            scaler.scale(loss).backward()
-        else:
-            loss.backward()
+        with trace_range("train/backward"):
+            if scaler is not None:
+                scaler.scale(loss).backward()
+            else:
+                loss.backward()
         if timing_enabled:
             phase_end = record_cuda_event()
             timing_events["backward"].append((phase_start, phase_end))
         phase_start = record_cuda_event() if timing_enabled else None
-        x, y, dataloader_state_dict = next(train_loader) # prefetch the next batch while the GPU is busy with forward/backward
+        with trace_range("train/next_batch"):
+            x, y, dataloader_state_dict = next(train_loader) # prefetch the next batch while the GPU is busy with forward/backward
         if timing_enabled:
             phase_end = record_cuda_event()
             timing_events["data"].append((phase_start, phase_end))
@@ -763,8 +838,9 @@ while True:
             group["weight_decay"] = muon_weight_decay
     if scaler is not None:
         phase_start = record_cuda_event() if timing_enabled else None
-        scaler.unscale_(optimizer)
-        grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0).item()
+        with trace_range("train/grad_clip"):
+            scaler.unscale_(optimizer)
+            grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0).item()
         if timing_enabled:
             phase_end = record_cuda_event()
             timing_events["grad_clip"].append((phase_start, phase_end))
@@ -775,19 +851,22 @@ while True:
             for v in scaler._found_inf_per_device(optimizer).values():
                 dist.all_reduce(v, op=dist.ReduceOp.MAX)
         phase_start = record_cuda_event() if timing_enabled else None
-        scaler.step(optimizer)
-        scaler.update()
+        with trace_range("train/optimizer"):
+            scaler.step(optimizer)
+            scaler.update()
         if timing_enabled:
             phase_end = record_cuda_event()
             timing_events["optimizer"].append((phase_start, phase_end))
     else:
         phase_start = record_cuda_event() if timing_enabled else None
-        grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0).item()
+        with trace_range("train/grad_clip"):
+            grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0).item()
         if timing_enabled:
             phase_end = record_cuda_event()
             timing_events["grad_clip"].append((phase_start, phase_end))
         phase_start = record_cuda_event() if timing_enabled else None
-        optimizer.step()
+        with trace_range("train/optimizer"):
+            optimizer.step()
         if timing_enabled:
             phase_end = record_cuda_event()
             timing_events["optimizer"].append((phase_start, phase_end))
@@ -795,9 +874,10 @@ while True:
     if args.moe_bias_update_rate > 0 and hasattr(orig_model, "update_moe_expert_bias"):
         moe_load_imbalance = orig_model.update_moe_expert_bias(args.moe_bias_update_rate)
     model.zero_grad(set_to_none=True)
-    train_loss_f = train_loss.item() # .item() is a CPU-GPU sync point
-    synchronize()
-    t1 = time.time()
+    with trace_range("train/loss_readback_and_sync"):
+        train_loss_f = train_loss.item() # .item() is a CPU-GPU sync point
+        synchronize()
+    t1 = time.perf_counter()
     dt = t1 - t0
     # -------------------------------------------------------------------------
 
@@ -887,6 +967,24 @@ while True:
         gc.disable() # nuclear intervention here: disable GC entirely except:
     elif step % 5000 == 0: # every 5000 steps...
         gc.collect() # manually collect, just to be safe for very, very long runs
+
+    if perf:
+        perf.end_step(
+            step - 1, tokens=total_batch_size, update_ms=dt * 1000,
+            peak_allocated_bytes=get_max_memory(), captured=captured,
+        )
+    if captured:
+        torch.cuda.nvtx.range_pop()
+        if step == profile_stop:
+            trace_range = nullcontext
+            # Keep collection open until the last marked step has finished on all ranks.
+            if ddp:
+                dist.barrier()
+            if master_process:
+                torch.cuda.nvtx.range_pop()
+
+if perf:
+    perf.close()
 
 # print a few more stats
 print0(f"Peak memory usage: {get_max_memory() / 1024 / 1024:.2f}MiB")

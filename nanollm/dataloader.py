@@ -24,6 +24,7 @@ Two loaders, each for a different training stage:
 import json as _json
 import os
 import random
+from contextlib import nullcontext
 
 import numpy as np
 import pyarrow.parquet as pq
@@ -121,6 +122,7 @@ def pretrain_loader_with_state(
     device="cuda",
     resume_state_dict=None,
     seed=42,
+    trace_range=nullcontext,
 ):
     """
     Pretrain dataloader over pre-tokenized parquet files in dataset_root.
@@ -164,14 +166,17 @@ def pretrain_loader_with_state(
     state = {"pq_idx": 0, "rg_idx": 0, "epoch": 1}
 
     while True:
-        for row_idx in range(B):
-            row_np, (pq_idx, rg_idx, epoch) = next(row_iter)
-            state = {"pq_idx": pq_idx, "rg_idx": rg_idx, "epoch": epoch}
-            row_buffer[row_idx] = row_np
+        with trace_range("data/read_rows"):
+            for row_idx in range(B):
+                row_np, (pq_idx, rg_idx, epoch) = next(row_iter)
+                state = {"pq_idx": pq_idx, "rg_idx": rg_idx, "epoch": epoch}
+                row_buffer[row_idx] = row_np
 
-        cpu_inputs.copy_(torch.from_numpy(row_buffer[:, :-1]).long())
-        cpu_targets.copy_(torch.from_numpy(row_buffer[:, 1:]).long())
-        gpu_buffer.copy_(cpu_buffer, non_blocking=use_cuda)
+        with trace_range("data/pack_cpu"):
+            cpu_inputs.copy_(torch.from_numpy(row_buffer[:, :-1]).long())
+            cpu_targets.copy_(torch.from_numpy(row_buffer[:, 1:]).long())
+        with trace_range("data/copy_to_device"):
+            gpu_buffer.copy_(cpu_buffer, non_blocking=use_cuda)
         yield inputs, targets, dict(state)
 
 
