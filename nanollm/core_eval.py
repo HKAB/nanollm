@@ -164,9 +164,8 @@ def forward_model(model, input_ids):
     return losses, predictions
 
 
-@torch.no_grad()
-def evaluate_example(idx, model, tokenizer, data, device, task_meta):
-    """Evaluate a single example, return True if correct, False otherwise"""
+def prepare_example(idx, model, tokenizer, data, task_meta):
+    """Render, tokenize and crop the sequences scored for a CORE example."""
     item = data[idx]
     task_type = task_meta['task_type']
     num_fewshot = task_meta['num_fewshot']
@@ -211,6 +210,16 @@ def evaluate_example(idx, model, tokenizer, data, device, task_meta):
                 new_start_idxs.append(s)
                 new_end_idxs.append(e)
         tokens, start_idxs, end_idxs = new_tokens, new_start_idxs, new_end_idxs
+
+    return tokens, start_idxs, end_idxs
+
+
+@torch.no_grad()
+def evaluate_example(idx, model, tokenizer, data, device, task_meta):
+    """Evaluate a single example, return True if correct, False otherwise"""
+    tokens, start_idxs, end_idxs = prepare_example(idx, model, tokenizer, data, task_meta)
+    task_type = task_meta['task_type']
+    item = data[idx]
 
     # Stack up all the sequences into a batch
     # Right padding cannot affect earlier causal predictions, and the scoring

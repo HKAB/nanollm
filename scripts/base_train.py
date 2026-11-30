@@ -70,7 +70,8 @@ from nanollm.loss_eval import evaluate_loss
 from nanollm.models.qwen import Linear
 from nanollm.profiler import CudaModuleProfiler
 from nanollm.tokenizer import get_tokenizer
-from scripts.base_eval import evaluate_core
+from nanollm.memory_preflight import check_cuda_memory, reclaim_cuda_cache
+from scripts.base_eval import check_core_memory, evaluate_core
 
 print_banner()
 
@@ -115,6 +116,10 @@ parser.add_argument("--moe-backend", type=str, default="auto", choices=["auto", 
 parser.add_argument("--linear-cross-entropy-backend", type=str, default="auto", choices=["auto", "torch", "liger"], help="Qwen and Ling training loss backend (auto uses Liger on CUDA when installed, otherwise PyTorch)")
 parser.add_argument("--timing-every", type=int, default=0, help="print lightweight CUDA phase/component timings every N training steps (0 disables)")
 parser.add_argument("--profile-module", action="append", default=[], metavar="LABEL=GLOB", help="aggregate first-microbatch CUDA forward time by module name glob or type:ClassGlob; repeatable")
+parser.add_argument(
+    "--memory-check-only", action="store_true",
+    help="run one CUDA training update and check enabled eval/sampling workloads, then exit without saving",
+)
 parser.add_argument("--no-compile", action="store_true", help="disable torch.compile (useful for debugging or unsupported hardware)")
 parser.add_argument("--logit-softcap", type=float, default=0.0, help="tanh softcap applied to logits before cross-entropy loss (0 = disabled, 15-30 typical)")
 parser.add_argument("--resume-from-step", type=int, default=-1, help="resume training from this step (-1 = disable)")
@@ -149,6 +154,8 @@ user_config = vars(args).copy()  # for logging
 # Compute init and wandb logging
 
 device_type = autodetect_device_type() if args.device_type == "" else args.device_type
+if args.memory_check_only and device_type != "cuda":
+    parser.error("--memory-check-only requires CUDA")
 ddp, ddp_rank, ddp_local_rank, ddp_world_size, device = compute_init(device_type)
 master_process = ddp_rank == 0 # this process will do logging, checkpointing etc.
 synchronize = torch.cuda.synchronize if device_type == "cuda" else lambda: None
@@ -514,18 +521,100 @@ print0(f"Tokens / micro-batch / rank: {args.device_batch_size} x {args.max_seq_l
 print0(f"Tokens / micro-batch: {world_tokens_per_fwdbwd:,}")
 print0(f"Total batch size {total_batch_size:,} => gradient accumulation steps: {grad_accum_steps}")
 
+
+eval_steps = args.eval_tokens // world_tokens_per_fwdbwd
+# Use the next loop boundary, with optimizer state and the prefetched batch still live.
+memory_check_step = step + int(step < num_iterations)
+if device_type == "cuda" and step < num_iterations:
+    print0("CUDA memory preflight | first training update", flush=True)
+
+
+def run_validation(steps):
+    model.eval()
+    try:
+        with disable_fp8(model):
+            return evaluate_loss(model, build_val_loader(), steps)
+    finally:
+        model.train()
+
+
+def run_samples(*, preflight=False):
+    prompts = [
+        "Một cây làm chẳng nên non,",
+        "Thấy Tấm bắt được một giỏ đầy, Cám bảo chị:",
+        "Trăm năm trong cõi người ta,",
+        "Cacbon có 2 hóa trị là",
+        "Vừa gà vừa chó bó lại cho tròn 36 con 100 chân chẵn. Hỏi có bao nhiêu con gà, bao nhiêu con chó?"
+    ]
+    tokenized_prompts = [tokenizer(prompt) for prompt in prompts]
+    sample_max_tokens = 16
+    sample_block_size = EngineConfig.block_size
+    # Prompts run sequentially: reserve only the longest sequence's cache,
+    # rather than budgeting against the entire GPU alongside training state.
+    sample_num_blocks = (
+        max(map(len, tokenized_prompts)) + sample_max_tokens + sample_block_size - 1
+    ) // sample_block_size
+    model.eval()
+    try:
+        with disable_fp8(orig_model), LLMEngine(
+            orig_model, tokenizer, EngineConfig(
+                max_num_seqs=1,
+                block_size=sample_block_size,
+                num_kv_blocks=sample_num_blocks,
+            ),
+        ) as engine:  # use orig_model to avoid recompilation
+            for tokens in tokenized_prompts:
+                sample = engine.generate(
+                    tokens,
+                    SamplingParams(
+                        max_tokens=sample_max_tokens, temperature=0,
+                        ignore_eos=preflight,
+                    ),
+                )[0]
+                if not preflight:
+                    print0(tokenizer.decode(
+                        sample.prompt_token_ids + sample.output_token_ids
+                    ))
+    finally:
+        model.train()
+
+
+def run_memory_preflight():
+    if args.eval_every > 0 and eval_steps > 0:
+        with check_cuda_memory(device, "validation loss", "Reduce --device-batch-size or --max-seq-len."):
+            run_validation(1)
+    if args.core_metric_every > 0:
+        with check_cuda_memory(
+            device, "CORE evaluation",
+            "Reduce --core-metric-max-per-task or disable periodic CORE with --core-metric-every -1.",
+        ):
+            model.eval()
+            try:
+                with disable_fp8(orig_model):
+                    check_core_memory(
+                        orig_model, tokenizer, device, args.core_metric_max_per_task, ddp_rank, ddp_world_size
+                    )
+            finally:
+                model.train()
+    if args.sample_every > 0 and master_process:
+        with check_cuda_memory(
+            device, "sampling",
+            "Reduce the training memory footprint or disable sampling with --sample-every -1.",
+        ):
+            run_samples(preflight=True)
+    if ddp:
+        dist.barrier()
+    print0("CUDA memory preflight passed", flush=True)
+
+
 # Go!
 while True:
     last_step = step == num_iterations # loop runs num_iterations+1 times so that we can eval/save at the end
     flops_so_far = num_flops_per_token * total_batch_size * step
 
     # once in a while: evaluate the val loss (all ranks participate)
-    if args.eval_every > 0 and (last_step or step % args.eval_every == 0):
-        model.eval()
-        val_loader = build_val_loader()
-        eval_steps = args.eval_tokens // (args.device_batch_size * args.max_seq_len * ddp_world_size)
-        with disable_fp8(model):
-            val_loss = evaluate_loss(model, val_loader, eval_steps)
+    if not args.memory_check_only and args.eval_every > 0 and (last_step or step % args.eval_every == 0):
+        val_loss = run_validation(eval_steps)
         print0(f"Step {step:05d} | Validation loss: {val_loss:.6f}")
         if val_loss < min_val_loss:
             min_val_loss = val_loss
@@ -537,74 +626,12 @@ while True:
             "system/gpu_memory_allocated_gib": get_current_memory() / (1024**3),
             "system/gpu_memory_peak_gib": get_max_memory() / (1024**3),
         })
-        model.train()
-
-    # once in a while: estimate the CORE metric (all ranks participate)
-    # use the original uncompiled model because the inputs keep changing shape
-    # disable FP8 for evaluation to use BF16 for more consistent/accurate results
-    results = {}
-    if args.core_metric_every > 0 and (last_step or (step > 0 and step % args.core_metric_every == 0)):
-        model.eval()
-        with disable_fp8(orig_model):
-            results = evaluate_core(orig_model, tokenizer, device, max_per_task=args.core_metric_max_per_task)
-        print0(f"Step {step:05d} | CORE metric: {results['core_metric']:.4f}")
-        raw_core_logs = {
-            f"core/{task_name}/accuracy": value
-            for task_name, value in results["results"].items()
-        }
-        centered_core_logs = {
-            f"core/{task_name}/centered": value
-            for task_name, value in results["centered_results"].items()
-        }
-        wandb_run.log({
-            "step": step,
-            "total_training_flops": flops_so_far,
-            "core_metric": results["core_metric"],
-            **raw_core_logs,
-            **centered_core_logs,
-        })
-        model.train()
-
-    # once in a while: sample from the model (only on master process)
-    # use the original uncompiled model because the inputs keep changing shape
-    if args.sample_every > 0 and master_process and (last_step or (step > 0 and step % args.sample_every == 0)):
-        model.eval()
-        prompts = [
-            "Một cây làm chẳng nên non,",
-            "Thấy Tấm bắt được một giỏ đầy, Cám bảo chị:",
-            "Trăm năm trong cõi người ta,",
-            "Cacbon có 2 hóa trị là",
-            "Vừa gà vừa chó bó lại cho tròn 36 con 100 chân chẵn. Hỏi có bao nhiêu con gà, bao nhiêu con chó?"
-        ]
-        tokenized_prompts = [tokenizer(prompt) for prompt in prompts]
-        sample_max_tokens = 16
-        sample_block_size = 256
-        # Prompts run sequentially: reserve only the longest sequence's cache,
-        # rather than budgeting against the entire GPU alongside training state.
-        sample_num_blocks = (
-            max(map(len, tokenized_prompts)) + sample_max_tokens + sample_block_size - 1
-        ) // sample_block_size
-        try:
-            with LLMEngine(
-                orig_model, tokenizer, EngineConfig(
-                    max_num_seqs=1,
-                    block_size=sample_block_size,
-                    num_kv_blocks=sample_num_blocks,
-                ),
-            ) as engine:  # use orig_model to avoid recompilation
-                for tokens in tokenized_prompts:
-                    with disable_fp8(orig_model):
-                        sample = engine.generate(
-                            tokens, SamplingParams(max_tokens=sample_max_tokens, temperature=0)
-                        )[0]
-                    print0(tokenizer.decode(
-                        sample.prompt_token_ids + sample.output_token_ids
-                    ))
-        finally:
-            model.train()
 
     # save checkpoint: at the end of the run, or every save_every steps, except at the first step or the resume step
-    if last_step or (step > 0 and step != args.resume_from_step and args.save_every > 0 and step % args.save_every == 0):
+    should_save = last_step or (
+        step > 0 and step != args.resume_from_step and args.save_every > 0 and step % args.save_every == 0
+    )
+    if should_save and not args.memory_check_only:
         save_checkpoint(
             checkpoint_dir,
             step,
@@ -633,6 +660,51 @@ while True:
             dist.barrier()
         if master_process:
             prune_checkpoints(checkpoint_dir, args.max_checkpoints)
+        if ddp:
+            dist.barrier()
+
+    if device_type == "cuda" and step == memory_check_step and (args.memory_check_only or not last_step):
+        run_memory_preflight()
+        if args.memory_check_only:
+            wandb_run.finish()
+            compute_cleanup()
+            raise SystemExit(0)
+
+    # once in a while: estimate the CORE metric (all ranks participate)
+    # use the original uncompiled model because the inputs keep changing shape
+    # disable FP8 for evaluation to use BF16 for more consistent/accurate results
+    results = {}
+    if args.core_metric_every > 0 and (last_step or (step > 0 and step % args.core_metric_every == 0)):
+        reclaim_cuda_cache(device)
+        model.eval()
+        with disable_fp8(orig_model):
+            results = evaluate_core(orig_model, tokenizer, device, max_per_task=args.core_metric_max_per_task)
+        print0(f"Step {step:05d} | CORE metric: {results['core_metric']:.4f}")
+        raw_core_logs = {
+            f"core/{task_name}/accuracy": value
+            for task_name, value in results["results"].items()
+        }
+        centered_core_logs = {
+            f"core/{task_name}/centered": value
+            for task_name, value in results["centered_results"].items()
+        }
+        wandb_run.log({
+            "step": step,
+            "total_training_flops": flops_so_far,
+            "core_metric": results["core_metric"],
+            **raw_core_logs,
+            **centered_core_logs,
+        })
+        model.train()
+
+    # Qualitative samples use the eager model and run after scheduled checkpoints.
+    should_sample = args.sample_every > 0 and (
+        last_step or (step > 0 and step % args.sample_every == 0)
+    )
+    if should_sample:
+        if master_process:
+            reclaim_cuda_cache(device)
+            run_samples()
         if ddp:
             dist.barrier()
 

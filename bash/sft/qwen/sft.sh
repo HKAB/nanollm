@@ -36,4 +36,5 @@ torchrun --nproc_per_node=8 --rdzv-conf "timeout=7200" -m scripts.chat_sft -- \
     --save-every 500 \
     --sample-every 500 \
     --sample-max-tokens 64 \
-    --chatcore-every -1
+    --chatcore-every -1 \
+    "$@"

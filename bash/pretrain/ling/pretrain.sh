@@ -36,4 +36,5 @@ python -m scripts.base_train \
     --core-metric-max-per-task 1000 \
     --sample-every 1000 \
     --save-every 5000 \
-    --timing-every 1
+    --timing-every 1 \
+    "$@"

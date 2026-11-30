@@ -16,7 +16,7 @@ from nanollm.tokenizer import get_tokenizer
 from tqdm import tqdm
 from transformers import AutoTokenizer
 
-from scripts.leakage_index import jsonl_rows, read_index
+from scripts.leakage_index import benchmark_digest, entry_digest, index_offsets, jsonl_rows, load_index
 
 logger = logging.getLogger(__name__)
 
@@ -222,7 +222,8 @@ def parse_args():
         "--architectures", nargs="+", default=["Qwen3_5ForConditionalGeneration"],
         help="Model architectures for the tokenizer wrapper (e.g. Qwen3_5ForConditionalGeneration).",
     )
-    parser.add_argument("--leakage-index", help="Skip rows flagged by the CORE leakage scan.")
+    parser.add_argument("--leakage-index",
+                        help="Create or refresh a CORE leakage index and skip its flagged rows.")
     return parser.parse_args()
 
 
@@ -274,10 +275,13 @@ def update_chunk_status(db_path, chunk_id, status):
     conn.close()
 
 
-def bind_leakage_index(db_path, output_dir, digest):
+def bind_leakage_index(db_path, output_dir, index, *, legacy_digest="", filenames=()):
+    digest = f"benchmark:{benchmark_digest(index)}" if index is not None else ""
     with sqlite3.connect(db_path) as conn:
         conn.execute("BEGIN IMMEDIATE")
         conn.execute("CREATE TABLE IF NOT EXISTS leakage_config (digest TEXT NOT NULL)")
+        conn.execute("""CREATE TABLE IF NOT EXISTS leakage_entries
+                        (filename TEXT PRIMARY KEY, digest TEXT NOT NULL)""")
         saved = conn.execute("SELECT digest FROM leakage_config").fetchone()
         if saved is None:
             existing_chunks = conn.execute("SELECT 1 FROM chunks LIMIT 1").fetchone()
@@ -285,7 +289,51 @@ def bind_leakage_index(db_path, output_dir, digest):
                 raise ValueError("Applying a leakage index requires a fresh output directory.")
             conn.execute("INSERT INTO leakage_config VALUES (?)", (digest,))
         elif saved[0] != digest:
-            raise ValueError("Changing the leakage index requires a fresh output directory.")
+            if not legacy_digest or saved[0] != legacy_digest:
+                raise ValueError("Changing the leakage benchmark or enabling/disabling filtering "
+                                 "requires a fresh output directory. To migrate an older output "
+                                 "directory, use the original index it was created with.")
+            # The legacy digest authenticates the original entries even if inputs were deleted.
+            registered = conn.execute("SELECT DISTINCT filename FROM chunks")
+            conn.executemany("INSERT INTO leakage_entries VALUES (?, ?)", (
+                (filename, entry_digest(index["files"][filename])) for (filename,) in registered
+            ))
+            conn.execute("UPDATE leakage_config SET digest = ?", (digest,))
+
+        if index is None or not filenames:
+            return
+        registered = dict(conn.execute("""
+            SELECT filename, digest FROM chunks
+            LEFT JOIN leakage_entries USING (filename) GROUP BY filename
+        """))
+        entries = [(filename, entry_digest(index["files"][filename])) for filename in filenames]
+        for filename, fingerprint in entries:
+            if registered.get(filename, fingerprint) != fingerprint:
+                raise ValueError(f"Indexed input changed after registration: {filename}. "
+                                 "Use a fresh output directory to pretokenize it.")
+        conn.executemany("INSERT OR REPLACE INTO leakage_entries VALUES (?, ?)", entries)
+
+
+def refresh_leakage_index(args, db_path, filenames):
+    from scripts.check_test_leakage import DEFAULT_DATASET, refresh_index
+
+    cached, legacy_digest = load_index(args.leakage_index)
+    if cached is not None:
+        if cached["mode"] != args.mode:
+            raise ValueError(f"Leakage index mode does not match {args.mode}: {args.leakage_index}")
+        bind_leakage_index(db_path, args.output_dir, cached, legacy_digest=legacy_digest)
+    elif not filenames:
+        return {}
+
+    dataset = cached["dataset"] if cached else os.getenv("NANOLLM_CORE_DATASET") or DEFAULT_DATASET
+    revision = cached["revision"] if cached else os.getenv("NANOLLM_CORE_DATASET_REVISION")
+    index = refresh_index(args.leakage_index, args.mode, filenames, args.cpu_count,
+                          cached=cached, dataset=dataset, revision=revision,
+                          allow_benchmark_change=cached is None)
+    offsets = index_offsets(index, filenames)
+    bind_leakage_index(db_path, args.output_dir, index, filenames=filenames)
+    logger.info("Loaded leakage index with %s flagged rows", sum(map(len, offsets.values())))
+    return offsets
 
 
 def chunk_offsets(offsets, filename, start, end):
@@ -485,6 +533,8 @@ def get_tokenizer_sft(args):
 
 def main():
     args = parse_args()
+    if args.cpu_count < 1:
+        raise ValueError("--cpu-count must be positive")
 
     os.makedirs(args.output_dir, exist_ok=True)
     if args.hf_home:
@@ -509,18 +559,19 @@ def main():
     all_filename = glob.glob(args.input_dir, recursive=True)
     all_filename = [f for f in all_filename if not any(ignore in f for ignore in args.ignore)]
 
+    offsets = {}
+    if args.leakage_index:
+        all_filename = sorted({os.path.realpath(filename) for filename in all_filename
+                               if os.path.isfile(filename)})
+        offsets = refresh_leakage_index(args, db_path, all_filename)
+    elif all_filename:
+        bind_leakage_index(db_path, args.output_dir, None)
+
     if not all_filename:
         logger.warning(f"No .jsonl files found matching {args.input_dir}")
         return
 
     logger.info(f"Found {len(all_filename)} total files to process.")
-
-    offsets, digest = {}, ""
-    if args.leakage_index:
-        all_filename = sorted({os.path.realpath(filename) for filename in all_filename})
-        offsets, digest = read_index(args.leakage_index, args.mode, all_filename)
-        logger.info("Loaded leakage index with %s flagged rows", sum(map(len, offsets.values())))
-    bind_leakage_index(db_path, args.output_dir, digest)
 
     if args.mode == "sft":
         run_sft(args, db_path, all_filename, offsets)
@@ -572,6 +623,10 @@ def main():
 
         if leftover_blocks:
             out_path = os.path.join(args.output_dir, "aggregated_master_leftovers.parquet")
+            shard = 1
+            while os.path.exists(out_path):
+                out_path = os.path.join(args.output_dir, f"aggregated_master_leftovers_{shard}.parquet")
+                shard += 1
             table = pa.Table.from_arrays([pa.array(leftover_blocks)], names=["input_ids"])
             pq.write_table(table, out_path)
             logger.info(f"Saved {len(leftover_blocks)} master leftover blocks.")

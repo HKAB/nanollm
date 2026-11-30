@@ -29,7 +29,7 @@ from nanollm.common import (
     get_base_dir,
     print0,
 )
-from nanollm.core_eval import evaluate_task
+from nanollm.core_eval import evaluate_task, forward_model, prepare_example, stack_sequences
 from nanollm.dataloader import pretrain_loader
 from nanovllm import EngineConfig, LLMEngine, SamplingParams
 from nanollm.loss_eval import evaluate_loss
@@ -39,26 +39,15 @@ from tasks.pretrain.core import CORE_TASKS, load_core_data
 # -----------------------------------------------------------------------------
 # CORE evaluation
 
-def evaluate_core(model, tokenizer, device, max_per_task=-1):
-    """
-    Evaluate a base model on the CORE benchmark.
-    Returns dict with results, centered_results, and core_metric.
-    """
+def core_task_batches(max_per_task):
     data_by_task = load_core_data()
-
-    # Evaluate each task
-    results = {}
-    centered_results = {}
     for task in CORE_TASKS:
-        start_time = time.time()
         label = task.label
         task_meta = {
             'task_type': task.task_type,
             'num_fewshot': task.num_fewshot,
             'continuation_delimiter': task.continuation_delimiter,
         }
-        print0(f"Evaluating: {label} ({task_meta['num_fewshot']}-shot, type: {task_meta['task_type']})... ", end='')
-
         data = list(data_by_task[label])
 
         # Shuffle for consistent subsampling when using max_per_task
@@ -66,6 +55,31 @@ def evaluate_core(model, tokenizer, device, max_per_task=-1):
         shuffle_rng.shuffle(data)
         if max_per_task > 0:
             data = data[:max_per_task]
+        yield task, task_meta, data
+
+
+def check_core_memory(model, tokenizer, device, max_per_task, rank, world_size):
+    """Exercise the longest scheduled example for each local choice count."""
+    largest = {}
+    for _, task_meta, data in core_task_batches(max_per_task):
+        for idx in range(rank, len(data), world_size):
+            tokens, _, _ = prepare_example(idx, model, tokenizer, data, task_meta)
+            rows, length = len(tokens), max(map(len, tokens))
+            if rows not in largest or length > largest[rows][0]:
+                largest[rows] = length, tokens
+    for _, tokens in largest.values():
+        inputs = stack_sequences(tokens, tokenizer.get_pad_token_id()).to(device)
+        forward_model(model, inputs)
+
+
+def evaluate_core(model, tokenizer, device, max_per_task=-1):
+    """Evaluate a base model on the CORE benchmark."""
+    results = {}
+    centered_results = {}
+    for task, task_meta, data in core_task_batches(max_per_task):
+        start_time = time.time()
+        label = task.label
+        print0(f"Evaluating: {label} ({task_meta['num_fewshot']}-shot, type: {task_meta['task_type']})... ", end='')
 
         accuracy = evaluate_task(model, tokenizer, data, device, task_meta)
         results[label] = accuracy

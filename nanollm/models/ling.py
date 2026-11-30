@@ -1043,8 +1043,10 @@ class Ling3Model(nn.Module):
 
     def forward(self, idx, targets=None, kv_cache=None, loss_reduction="mean",
                 cu_seqlens=None, position_ids=None, logit_positions=None,
-                return_hidden_states=False):
+                return_hidden_states=False, hidden_states_only=False):
         b, t = idx.shape
+        if targets is not None and hidden_states_only:
+            raise ValueError("hidden_states_only cannot be used when targets are provided")
         if targets is not None and logit_positions is not None:
             raise ValueError("logit_positions cannot be used when targets are provided")
         if position_ids is None:
@@ -1083,6 +1085,8 @@ class Ling3Model(nn.Module):
                 if logit_positions.shape != (b,):
                     raise ValueError("logit_positions must have shape (batch_size,)")
                 x = x[torch.arange(b, device=x.device), logit_positions].unsqueeze(1)
+        if hidden_states_only:
+            return x
         if targets is not None and self.linear_cross_entropy_backend == "liger":
             if loss_reduction not in self.liger_linear_cross_entropy:
                 raise ValueError("loss_reduction must be mean, sum, or none")

@@ -31,4 +31,5 @@ torchrun --nproc_per_node=8 --rdzv-conf "timeout=7200" -m scripts.base_train -- 
     --core-metric-every 1000 \
     --core-metric-max-per-task 1000 \
     --sample-every 1000 \
-    --save-every 5000
+    --save-every 5000 \
+    "$@"

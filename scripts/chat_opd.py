@@ -1,4 +1,4 @@
-"""On-policy distillation with token-level importance sampling."""
+"""On-policy distillation with sampled or exact reverse KL."""
 
 import argparse
 import json
@@ -31,6 +31,7 @@ from nanollm.common import (
     get_peak_flops,
     print0,
 )
+from nanollm.reverse_kl import linear_reverse_kl, resolve_reverse_kl_backend
 from nanovllm import EngineConfig, LLMEngine, OutputSpec, SamplingParams
 
 
@@ -85,6 +86,24 @@ def load_teacher(args, device):
     return teacher, tokenizer.tokenizer
 
 
+def exact_teacher_head(teacher, backend):
+    if backend == "native":
+        return teacher.lm_head, teacher.logit_softcap
+    # These text forwards apply a plain linear head and optional final softcap.
+    supported = {"gemma4", "gemma4_text", "llama", "qwen2", "qwen3"}
+    head = teacher.get_output_embeddings()
+    if (teacher.config.model_type not in supported or teacher.base_model is teacher
+            or type(head) is not torch.nn.Linear):
+        raise ValueError(f"Exact reverse KL does not support the output head of {type(teacher).__name__}")
+    return head, getattr(teacher.config.get_text_config(), "final_logit_softcapping", None) or 0.0
+
+
+def exact_teacher_hidden(teacher, backend, inputs):
+    if backend == "transformers":
+        return teacher.base_model(input_ids=inputs, use_cache=False, return_dict=True).last_hidden_state
+    return teacher(inputs, hidden_states_only=True)
+
+
 def render_prompt(tokenizer, prompt, prompt_format, max_seq_len):
     if prompt_format == "raw":
         return tokenizer.encode(prompt, prepend=tokenizer.get_bos_token_id())
@@ -103,13 +122,14 @@ def collate_rollouts(outputs, pad_id, device):
         sequences.append(torch.tensor((prompt + completion)[:-1], device=device))
         # The last prompt position predicts the first completion token.
         targets.append(torch.tensor([-1] * (len(prompt) - 1) + completion, device=device))
-        sampled_logprobs.append(torch.nn.functional.pad(output.token_logprobs, (len(prompt) - 1, 0)))
+        if output.token_logprobs is not None:
+            sampled_logprobs.append(torch.nn.functional.pad(output.token_logprobs, (len(prompt) - 1, 0)))
 
     pad = torch.nn.utils.rnn.pad_sequence
     return (
         pad(sequences, batch_first=True, padding_value=pad_id),
         pad(targets, batch_first=True, padding_value=-1),
-        pad(sampled_logprobs, batch_first=True),
+        pad(sampled_logprobs, batch_first=True) if sampled_logprobs else None,
     )
 
 
@@ -205,6 +225,10 @@ def train(args, ddp, rank, world_size, device):
         teacher_config = teacher_config.get_text_config()
     if teacher_config.vocab_size < student.config.vocab_size:
         raise ValueError("The teacher must score every token ID the student can sample")
+    exact = args.objective == "exact-reverse-kl"
+    if exact:
+        kl_backend = resolve_reverse_kl_backend(args.reverse_kl_backend, device)
+        teacher_head, teacher_softcap = exact_teacher_head(teacher, args.teacher_hf_backend)
     max_seq_len = min(
         args.max_seq_len,
         student.config.context_length,
@@ -234,6 +258,8 @@ def train(args, ddp, rank, world_size, device):
     print0(f"Student native ({type(student).__name__}, nanoVLLM rollout) | "
            f"teacher {args.teacher_hf_backend} ({type(teacher).__name__})", flush=True)
     print0(f"{num_steps} OPD steps | {args.rollout_prompts * args.num_samples} completions per step", flush=True)
+    if exact:
+        print0(f"Exact full-vocabulary reverse KL | {kl_backend} backend", flush=True)
     engine = LLMEngine(student, tokenizer, engine_config)
     log_cuda = rank == 0 and device.type == "cuda"
     gpu_peak_flops = get_peak_flops(torch.cuda.get_device_name(device)) if log_cuda else math.inf
@@ -254,38 +280,58 @@ def train(args, ddp, rank, world_size, device):
                         max_tokens=args.max_new_tokens, num_samples=args.num_samples,
                         seed=args.seed + ((step - 1) * world_size + rank) * prompts_per_rank * args.num_samples,
                     ),
-                    output=OutputSpec(logprobs=True),
+                    output=OutputSpec(logprobs=not exact),
                 )
             engine.release_cache()
 
         token_count = torch.tensor(sum(len(out.output_token_ids) for out in outputs), device=device)
         if ddp:
             dist.all_reduce(token_count)
-        totals = torch.zeros(3, device=device)
+        totals = torch.zeros(1 if exact else 3, device=device)
         student_flops = 0
         for offset in range(0, len(outputs), args.device_batch_size):
             inputs, targets, sampled = collate_rollouts(outputs[offset:offset + args.device_batch_size], pad_id, device)
             if estimate_flops is not None:
                 student_flops += estimate_flops(*inputs.shape)
             mask = targets >= 0
-            sampled = sampled[mask]
+            if exact:
+                positions = mask.flatten().nonzero(as_tuple=True)[0]
+            else:
+                sampled = sampled[mask]
             with measure_phase(timings, "teacher", device), torch.no_grad():
-                if args.teacher_hf_backend == "transformers":
-                    logits = teacher(input_ids=inputs, use_cache=False).logits
+                if exact:
+                    hidden = exact_teacher_hidden(teacher, args.teacher_hf_backend, inputs)
+                    teacher_hidden = hidden.flatten(0, 1).index_select(0, positions)
+                    del hidden
                 else:
-                    logits = teacher(inputs)
-                advantages = completion_logprobs(logits, targets, mask) - sampled
-                del logits
+                    if args.teacher_hf_backend == "transformers":
+                        logits = teacher(input_ids=inputs, use_cache=False).logits
+                    else:
+                        logits = teacher(inputs)
+                    advantages = completion_logprobs(logits, targets, mask) - sampled
+                    del logits
 
             with measure_phase(timings, "student_forward", device):
-                current = completion_logprobs(student(inputs), targets, mask)
-                # Prepare for asynchronous training, not useful if synchronous training.
-                losses, ratios = importance_sampling(current, sampled, advantages)
+                if exact:
+                    hidden = student(inputs, hidden_states_only=True)
+                    student_hidden = hidden.flatten(0, 1).index_select(0, positions)
+                    del hidden
+                    losses = linear_reverse_kl(
+                        student_hidden, student.lm_head.weight, teacher_hidden, teacher_head.weight,
+                        teacher_bias=teacher_head.bias, student_softcap=student.logit_softcap,
+                        teacher_softcap=teacher_softcap, backend=kl_backend,
+                    )
+                else:
+                    current = completion_logprobs(student(inputs), targets, mask)
+                    losses, ratios = importance_sampling(current, sampled, advantages)
                 loss_sum = losses.sum()
             with measure_phase(timings, "student_backward", device):
                 # Gradient averaging across ranks gives a global completion-token mean.
                 (loss_sum * world_size / token_count).backward()
-            totals += torch.stack((loss_sum.detach(), -advantages.sum(), ratios.detach().sum()))
+            if exact:
+                totals += loss_sum.detach()
+            else:
+                totals += torch.stack((loss_sum.detach(), -advantages.sum(), ratios.detach().sum()))
 
         if ddp:
             for parameter in student.parameters():
@@ -298,9 +344,15 @@ def train(args, ddp, rank, world_size, device):
             optimizer.zero_grad(set_to_none=True)
 
         if rank == 0:
-            loss, reverse_kl, ratio = (totals / token_count).tolist()
-            logs = dict(step=step, loss=loss, teacher_kl=reverse_kl, importance_ratio=ratio,
-                        completion_tokens=token_count.item(), grad_norm=grad_norm.item())
+            loss, *sampled_metrics = (totals / token_count).tolist()
+            logs = dict(step=step, loss=loss, completion_tokens=token_count.item(), grad_norm=grad_norm.item())
+            if exact:
+                logs["teacher_kl"] = loss
+                objective_text = f"exact reverse KL {loss:.6f}"
+            else:
+                reverse_kl, ratio = sampled_metrics
+                logs.update(teacher_kl=reverse_kl, importance_ratio=ratio)
+                objective_text = f"loss {loss:.6f} | sampled reverse KL {reverse_kl:.6f} | mean ratio {ratio:.6f}"
             step_seconds = perf_counter() - step_started
             # The scalar copies above wait for all timed work on the CUDA stream.
             phases = phase_seconds(timings)
@@ -328,8 +380,7 @@ def train(args, ddp, rank, world_size, device):
                     mfu = 100 * student_flops / (step_seconds * gpu_peak_flops)
                     logs["train/student_mfu"] = mfu
                     gpu_text += f" | student MFU {mfu:.1f}%"
-            print0(f"Step {step}/{num_steps} | loss {loss:.6f} | sampled reverse KL {reverse_kl:.6f} "
-                   f"| mean ratio {ratio:.6f} | grad norm {logs['grad_norm']:.6f} "
+            print0(f"Step {step}/{num_steps} | {objective_text} | grad norm {logs['grad_norm']:.6f} "
                    f"| tokens {logs['completion_tokens']} | {step_seconds:.2f}s | {tok_per_sec:.1f} tok/s"
                    f" | {phase_text}{gpu_text} | ETA {eta}", flush=True)
             wandb_run.log(logs)
@@ -346,6 +397,9 @@ def main():
     add_model_args(parser)
     add_model_args(parser, "teacher-")
     parser.add_argument("--teacher-hf-backend", choices=("native", "transformers"), default="native")
+    parser.add_argument("--objective", choices=("sampled", "exact-reverse-kl"), default="sampled")
+    parser.add_argument("--reverse-kl-backend", choices=("auto", "torch", "triton"), default="auto",
+                        help="Exact reverse KL backend (auto uses Triton on NVIDIA CUDA when installed)")
     parser.add_argument("--dataset", default="hkab/vi-ifeval")
     parser.add_argument("--dataset-split", default="test")
     parser.add_argument("--prompt-file", help="Local JSON, JSONL, or parquet with a prompt column")
