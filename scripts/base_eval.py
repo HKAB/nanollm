@@ -29,7 +29,7 @@ from nanollm.common import (
     get_base_dir,
     print0,
 )
-from nanollm.core_eval import evaluate_task, forward_model, prepare_example, stack_sequences
+from nanollm.core_eval import evaluate_task
 from nanollm.dataloader import pretrain_loader
 from nanovllm import EngineConfig, LLMEngine, SamplingParams
 from nanollm.loss_eval import evaluate_loss
@@ -56,20 +56,6 @@ def core_task_batches(max_per_task):
         if max_per_task > 0:
             data = data[:max_per_task]
         yield task, task_meta, data
-
-
-def check_core_memory(model, tokenizer, device, max_per_task, rank, world_size):
-    """Exercise the longest scheduled example for each local choice count."""
-    largest = {}
-    for _, task_meta, data in core_task_batches(max_per_task):
-        for idx in range(rank, len(data), world_size):
-            tokens, _, _ = prepare_example(idx, model, tokenizer, data, task_meta)
-            rows, length = len(tokens), max(map(len, tokens))
-            if rows not in largest or length > largest[rows][0]:
-                largest[rows] = length, tokens
-    for _, tokens in largest.values():
-        inputs = stack_sequences(tokens, tokenizer.get_pad_token_id()).to(device)
-        forward_model(model, inputs)
 
 
 def evaluate_core(model, tokenizer, device, max_per_task=-1):

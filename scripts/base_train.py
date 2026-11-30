@@ -71,8 +71,8 @@ from nanollm.models.qwen import Linear
 from nanollm.profiler import CudaModuleProfiler
 from nanollm.training_perf import TrainingPerfRecorder
 from nanollm.tokenizer import get_tokenizer
-from nanollm.memory_preflight import check_cuda_memory, reclaim_cuda_cache
-from scripts.base_eval import check_core_memory, evaluate_core
+from nanollm.cuda_memory import reclaim_cuda_cache
+from scripts.base_eval import evaluate_core
 
 print_banner()
 
@@ -120,10 +120,6 @@ parser.add_argument("--profile-module", action="append", default=[], metavar="LA
 parser.add_argument("--perf", action="store_true", help="write per-rank performance metrics under the model checkpoint directory")
 parser.add_argument("--profile-start-step", type=int, help="first zero-based optimizer step to capture with Nsight Systems")
 parser.add_argument("--profile-steps", type=int, default=5, help="number of consecutive steps to capture with --profile-start-step")
-parser.add_argument(
-    "--memory-check-only", action="store_true",
-    help="run one CUDA training update and check enabled eval/sampling workloads, then exit without saving",
-)
 parser.add_argument("--no-compile", action="store_true", help="disable torch.compile (useful for debugging or unsupported hardware)")
 parser.add_argument("--logit-softcap", type=float, default=0.0, help="tanh softcap applied to logits before cross-entropy loss (0 = disabled, 15-30 typical)")
 parser.add_argument("--resume-from-step", type=int, default=-1, help="resume training from this step (-1 = disable)")
@@ -158,11 +154,7 @@ user_config = vars(args).copy()  # for logging
 # Compute init and wandb logging
 
 device_type = autodetect_device_type() if args.device_type == "" else args.device_type
-if args.memory_check_only and device_type != "cuda":
-    parser.error("--memory-check-only requires CUDA")
 perf_enabled = args.perf or args.profile_start_step is not None
-if perf_enabled and args.memory_check_only:
-    parser.error("performance collection requires a training run")
 if args.profile_start_step is not None:
     if device_type != "cuda":
         parser.error("--profile-start-step requires CUDA")
@@ -552,6 +544,7 @@ if perf_enabled:
         perf = TrainingPerfRecorder(
             perf_dir,
             rank=ddp_rank,
+            cuda_device=device if device_type == "cuda" else None,
             metadata={
                 "world_size": ddp_world_size,
                 "device": str(device),
@@ -572,13 +565,12 @@ if perf_enabled:
         parser.error(f"performance metrics already exist in {perf_dir}. Move that directory or use a different --model-tag.")
     print0(f"Performance metrics will be written to {perf_dir}", flush=True)
 perf_phase = perf.phase if perf else nullcontext
+perf_oom = perf.watch_oom if perf and device_type == "cuda" else lambda *_: nullcontext()
+if perf and device_type == "cuda":
+    get_max_memory = perf.run_peak_allocated
 
 
 eval_steps = args.eval_tokens // world_tokens_per_fwdbwd
-# Use the next loop boundary, with optimizer state and the prefetched batch still live.
-memory_check_step = step + int(step < num_iterations)
-if device_type == "cuda" and step < num_iterations:
-    print0("CUDA memory preflight | first training update", flush=True)
 
 
 def run_validation(steps):
@@ -590,7 +582,7 @@ def run_validation(steps):
         model.train()
 
 
-def run_samples(*, preflight=False):
+def run_samples():
     prompts = [
         "Một cây làm chẳng nên non,",
         "Thấy Tấm bắt được một giỏ đầy, Cám bảo chị:",
@@ -620,43 +612,13 @@ def run_samples(*, preflight=False):
                     tokens,
                     SamplingParams(
                         max_tokens=sample_max_tokens, temperature=0,
-                        ignore_eos=preflight,
                     ),
                 )[0]
-                if not preflight:
-                    print0(tokenizer.decode(
-                        sample.prompt_token_ids + sample.output_token_ids
-                    ))
+                print0(tokenizer.decode(
+                    sample.prompt_token_ids + sample.output_token_ids
+                ))
     finally:
         model.train()
-
-
-def run_memory_preflight():
-    if args.eval_every > 0 and eval_steps > 0:
-        with check_cuda_memory(device, "validation loss", "Reduce --device-batch-size or --max-seq-len."):
-            run_validation(1)
-    if args.core_metric_every > 0:
-        with check_cuda_memory(
-            device, "CORE evaluation",
-            "Reduce --core-metric-max-per-task or disable periodic CORE with --core-metric-every -1.",
-        ):
-            model.eval()
-            try:
-                with disable_fp8(orig_model):
-                    check_core_memory(
-                        orig_model, tokenizer, device, args.core_metric_max_per_task, ddp_rank, ddp_world_size
-                    )
-            finally:
-                model.train()
-    if args.sample_every > 0 and master_process:
-        with check_cuda_memory(
-            device, "sampling",
-            "Reduce the training memory footprint or disable sampling with --sample-every -1.",
-        ):
-            run_samples(preflight=True)
-    if ddp:
-        dist.barrier()
-    print0("CUDA memory preflight passed", flush=True)
 
 
 # Go!
@@ -674,10 +636,10 @@ while True:
     if captured:
         torch.cuda.nvtx.range_push(f"train/step {step} rank {ddp_rank}")
     if perf:
-        perf.begin_step()
+        perf.begin_step(step, captured=captured)
 
     # once in a while: evaluate the val loss (all ranks participate)
-    if not args.memory_check_only and args.eval_every > 0 and (last_step or step % args.eval_every == 0):
+    if args.eval_every > 0 and (last_step or step % args.eval_every == 0):
         with perf_phase("validation"), trace_range("validation"):
             val_loss = run_validation(eval_steps)
             print0(f"Step {step:05d} | Validation loss: {val_loss:.6f}")
@@ -696,7 +658,7 @@ while True:
     should_save = last_step or (
         step > 0 and step != args.resume_from_step and args.save_every > 0 and step % args.save_every == 0
     )
-    if should_save and not args.memory_check_only:
+    if should_save:
         with perf_phase("checkpoint"), trace_range("checkpoint"):
             save_checkpoint(
                 checkpoint_dir,
@@ -728,14 +690,6 @@ while True:
                 prune_checkpoints(checkpoint_dir, args.max_checkpoints)
             if ddp:
                 dist.barrier()
-
-    if device_type == "cuda" and step == memory_check_step and (args.memory_check_only or not last_step):
-        with perf_phase("memory_preflight"), trace_range("memory_preflight"):
-            run_memory_preflight()
-        if args.memory_check_only:
-            wandb_run.finish()
-            compute_cleanup()
-            raise SystemExit(0)
 
     # once in a while: estimate the CORE metric (all ranks participate)
     # use the original uncompiled model because the inputs keep changing shape
@@ -780,14 +734,16 @@ while True:
     # termination conditions (TODO: possibly also add loss explosions etc.)
     if last_step:
         if perf:
-            perf.end_step(step, tokens=0, update_ms=None, peak_allocated_bytes=get_max_memory(), captured=False)
+            perf.end_step(tokens=0, update_ms=None)
         break
 
     # -------------------------------------------------------------------------
     # single training step
     # evaluate the gradient
-    with trace_range("train/pre_update_sync"):
+    with perf_oom("pre_update_sync"), trace_range("train/pre_update_sync"):
         synchronize()
+    if perf:
+        perf.before_update()
     t0 = time.perf_counter()
     timing_enabled = (
         device_type == "cuda"
@@ -803,7 +759,7 @@ while True:
         if timing_enabled and micro_step == 0 and args.profile_module:
             component_timer = CudaModuleProfiler(orig_model, args.profile_module)
         phase_start = record_cuda_event() if timing_enabled else None
-        with trace_range("train/forward"):
+        with perf_oom("forward", micro_step), trace_range("train/forward"):
             loss = model(x, y)
         if timing_enabled:
             phase_end = record_cuda_event()
@@ -813,7 +769,7 @@ while True:
         train_loss = loss.detach() # for logging
         loss = loss / grad_accum_steps # each .backward() is a grad sum => normalize loss here
         phase_start = record_cuda_event() if timing_enabled else None
-        with trace_range("train/backward"):
+        with perf_oom("backward", micro_step), trace_range("train/backward"):
             if scaler is not None:
                 scaler.scale(loss).backward()
             else:
@@ -822,7 +778,7 @@ while True:
             phase_end = record_cuda_event()
             timing_events["backward"].append((phase_start, phase_end))
         phase_start = record_cuda_event() if timing_enabled else None
-        with trace_range("train/next_batch"):
+        with perf_oom("next_batch", micro_step), trace_range("train/next_batch"):
             x, y, dataloader_state_dict = next(train_loader) # prefetch the next batch while the GPU is busy with forward/backward
         if timing_enabled:
             phase_end = record_cuda_event()
@@ -838,7 +794,7 @@ while True:
             group["weight_decay"] = muon_weight_decay
     if scaler is not None:
         phase_start = record_cuda_event() if timing_enabled else None
-        with trace_range("train/grad_clip"):
+        with perf_oom("grad_clip"), trace_range("train/grad_clip"):
             scaler.unscale_(optimizer)
             grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0).item()
         if timing_enabled:
@@ -851,7 +807,7 @@ while True:
             for v in scaler._found_inf_per_device(optimizer).values():
                 dist.all_reduce(v, op=dist.ReduceOp.MAX)
         phase_start = record_cuda_event() if timing_enabled else None
-        with trace_range("train/optimizer"):
+        with perf_oom("optimizer"), trace_range("train/optimizer"):
             scaler.step(optimizer)
             scaler.update()
         if timing_enabled:
@@ -859,13 +815,13 @@ while True:
             timing_events["optimizer"].append((phase_start, phase_end))
     else:
         phase_start = record_cuda_event() if timing_enabled else None
-        with trace_range("train/grad_clip"):
+        with perf_oom("grad_clip"), trace_range("train/grad_clip"):
             grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0).item()
         if timing_enabled:
             phase_end = record_cuda_event()
             timing_events["grad_clip"].append((phase_start, phase_end))
         phase_start = record_cuda_event() if timing_enabled else None
-        with trace_range("train/optimizer"):
+        with perf_oom("optimizer"), trace_range("train/optimizer"):
             optimizer.step()
         if timing_enabled:
             phase_end = record_cuda_event()
@@ -874,7 +830,7 @@ while True:
     if args.moe_bias_update_rate > 0 and hasattr(orig_model, "update_moe_expert_bias"):
         moe_load_imbalance = orig_model.update_moe_expert_bias(args.moe_bias_update_rate)
     model.zero_grad(set_to_none=True)
-    with trace_range("train/loss_readback_and_sync"):
+    with perf_oom("loss_readback_and_sync"), trace_range("train/loss_readback_and_sync"):
         train_loss_f = train_loss.item() # .item() is a CPU-GPU sync point
         synchronize()
     t1 = time.perf_counter()
@@ -969,10 +925,7 @@ while True:
         gc.collect() # manually collect, just to be safe for very, very long runs
 
     if perf:
-        perf.end_step(
-            step - 1, tokens=total_batch_size, update_ms=dt * 1000,
-            peak_allocated_bytes=get_max_memory(), captured=captured,
-        )
+        perf.end_step(tokens=total_batch_size, update_ms=dt * 1000)
     if captured:
         torch.cuda.nvtx.range_pop()
         if step == profile_stop:

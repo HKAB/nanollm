@@ -1,11 +1,16 @@
 """Opt-in per-rank training telemetry for offline analysis."""
 
 import json
+import logging
 import socket
 import subprocess
 from contextlib import contextmanager
 from pathlib import Path
 from time import perf_counter
+
+import torch
+
+from nanollm.cuda_memory import sample_cuda_memory
 
 
 def git_revision():
@@ -22,9 +27,13 @@ def git_revision():
 
 
 class TrainingPerfRecorder:
-    def __init__(self, directory, *, rank, metadata):
+    def __init__(self, directory, *, rank, metadata, cuda_device=None):
         directory = Path(directory)
         directory.mkdir(parents=True, exist_ok=True)
+        self.directory = directory
+        self.rank = rank
+        self.cuda_device = cuda_device
+        self.previous_peak = 0
         self.file = (directory / f"rank-{rank:05d}.jsonl").open("x", buffering=1, encoding="utf-8")
         self.loop_started = None
         self.write({
@@ -35,32 +44,83 @@ class TrainingPerfRecorder:
     def write(self, record):
         self.file.write(json.dumps(record, allow_nan=False, separators=(",", ":")) + "\n")
 
-    def begin_step(self):
+    def run_peak_allocated(self):
+        return max(self.previous_peak, torch.cuda.max_memory_allocated(self.cuda_device))
+
+    def begin_step(self, step, *, captured=False):
         self.started = perf_counter()
         if self.loop_started is None:
             self.loop_started = self.started
+        self.step = step
+        self.captured = captured
         self.phases = {}
+        self.memory = {}
+        if self.cuda_device is not None:
+            self.previous_peak = self.run_peak_allocated()
+            torch.cuda.reset_peak_memory_stats(self.cuda_device)
+            self.memory["step_start"] = sample_cuda_memory(self.cuda_device)
+
+    def before_update(self):
+        if self.cuda_device is not None:
+            self.memory["before_update"] = sample_cuda_memory(self.cuda_device)
 
     @contextmanager
     def phase(self, name):
         start = perf_counter()
         try:
-            yield
+            with self.watch_oom(name):
+                yield
         finally:
             self.phases[name] = (perf_counter() - start) * 1000
 
-    def end_step(self, step, *, tokens, update_ms, peak_allocated_bytes, captured):
+    @contextmanager
+    def watch_oom(self, phase, microbatch=None):
+        try:
+            yield
+        except torch.cuda.OutOfMemoryError as error:
+            if self.cuda_device is not None:
+                try:
+                    self.record_oom(phase, microbatch, error)
+                except Exception as diagnostic_error:
+                    logging.getLogger(__name__).warning("Could not write CUDA OOM telemetry: %s", diagnostic_error)
+            raise
+
+    def record_oom(self, phase, microbatch, error):
+        record = {
+            "kind": "oom",
+            "step": self.step,
+            "phase": phase,
+            "microbatch": microbatch,
+            "captured": self.captured,
+            "message": str(error),
+            "memory": dict(self.memory),
+        }
+        try:
+            record["memory"]["oom"] = sample_cuda_memory(self.cuda_device)
+        except Exception as diagnostic_error:
+            record["memory_error"] = str(diagnostic_error)
+        snapshot = self.directory / f"oom-rank-{self.rank:05d}-step-{self.step:06d}.pickle"
+        try:
+            torch.cuda.memory._dump_snapshot(str(snapshot))
+            record["snapshot"] = snapshot.name
+        except Exception as diagnostic_error:
+            record["snapshot_error"] = str(diagnostic_error)
+        self.write(record)
+
+    def end_step(self, *, tokens, update_ms):
         finished = perf_counter()
+        if self.cuda_device is not None:
+            self.memory["step_end"] = sample_cuda_memory(self.cuda_device)
         self.write({
             "kind": "step",
-            "step": step,
+            "step": self.step,
             "tokens": tokens,
             "loop_ms": (finished - self.started) * 1000,
             "elapsed_ms": (finished - self.loop_started) * 1000,
             "update_ms": update_ms,
-            "peak_allocated_bytes": peak_allocated_bytes,
+            "memory": self.memory,
             "phase_wall_ms": self.phases,
-            "captured": captured,
+            "captured": self.captured,
         })
 
     def close(self):

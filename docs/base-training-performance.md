@@ -4,7 +4,7 @@ Normal `base_train` launches keep their existing timing and logging. There are t
 
 | Option | Cost and output |
 | --- | --- |
-| `--perf` | Lightweight collection. Each rank writes one JSONL row per step using existing update timing and memory counters, plus host timings for periodic work. |
+| `--perf` | Each rank writes step timing, GPU memory samples, and allocator peaks to JSONL. A CUDA OOM during an instrumented phase also writes a failure record and attempts to save an allocator snapshot. |
 | `--profile-start-step N --profile-steps COUNT` | Enables metrics automatically and marks a bounded tracing window. Run under Nsight Systems to collect a timeline. Capture adds overhead during the window. |
 | `python -m scripts.analyze_training_perf DIR` | Optional offline analysis. Generates `DIR/report.html` after training. No analyzer runs inside the trainer. |
 
@@ -52,6 +52,14 @@ python -m scripts.analyze_training_perf "$capture_dir" \
 ```
 
 Open `report.html` in a browser. The report shows loop throughput, p50 and p95 update latency, a clickable latency chart, per-rank details, and cumulative periodic phase time. The baseline comparison uses matching completed untraced steps on both runs. Use both runs' configuration panels to check comparability. Loop throughput covers the training loop through final evaluation and checkpointing, excluding setup and teardown.
+
+## Investigate GPU memory
+
+Start with `--perf` to measure the workload without an Nsight capture. Each rank samples device-wide free and total VRAM plus PyTorch allocated and reserved bytes at step start, immediately before the optimizer update's first microbatch, and at step end. PyTorch allocator peaks cover the whole step, including periodic work. The lowest sampled free value can miss transient dips, and free VRAM and unused reserved memory cannot be added to predict whether a large allocation will succeed.
+
+For a CUDA OOM in a measured phase, the report shows the failing rank, step, phase, microbatch when applicable, and the original error. It includes the last boundary samples and an OOM-time sample when available. Open the linked `.pickle` with the [PyTorch memory viewer](https://pytorch.org/memory_viz) to inspect the allocator state after the failure. The snapshot contains PyTorch allocator segments and blocks. Allocations made directly by libraries such as NCCL can still affect device-wide free VRAM.
+
+For a memory timeline, add `--cuda-memory-usage=true` to the `nsys profile` command and inspect the CUDA GPU Memory Allocation Graph. Choose a short window that includes the failing step and the preceding updates. Memory tracing can add overhead, so compare it with a metrics-only run when GPU headroom is tight. [Nsight Systems User Guide](https://docs.nvidia.com/nsight-systems/UserGuide/#cuda-gpu-memory-allocation-graph)
 
 For GPU timing, open the linked `.nsys-rep` in Nsight Systems. Search for a label such as `train/step 20 rank 0`, then inspect the CUDA API, GPU stream, and copy lanes. The data labels show where the host loaded rows, packed tensors, and submitted the copy. The CUDA copy lane shows when the GPU transfer ran. GPU work across streams can overlap.
 

@@ -12,6 +12,7 @@ from urllib.parse import quote
 def read_run(directory):
     metadata = {}
     steps = defaultdict(dict)
+    failures = []
     for path in sorted(directory.glob("rank-*.jsonl")):
         with path.open(encoding="utf-8") as stream:
             run = json.loads(stream.readline())
@@ -25,6 +26,9 @@ def read_run(directory):
                     break
                 row = json.loads(line)
                 step = row["step"]
+                if row["kind"] == "oom":
+                    failures.append((rank, row))
+                    continue
                 if row["kind"] != "step" or rank in steps[step]:
                     raise ValueError(f"Invalid or duplicate step {step} in {path}")
                 steps[step][rank] = row
@@ -36,8 +40,11 @@ def read_run(directory):
     for rank, header in metadata.items():
         if not 0 <= rank < run["world_size"] or any(header[key] != run[key] for key in shared_keys):
             raise ValueError(f"Inconsistent telemetry header for rank {rank} in {directory}")
-    complete = {step: rows for step, rows in sorted(steps.items()) if len(rows) == run["world_size"]}
-    return run, metadata, complete
+    return run, metadata, dict(sorted(steps.items())), failures
+
+
+def complete_steps(run, steps):
+    return {step: rows for step, rows in steps.items() if len(rows) == run["world_size"]}
 
 
 def update_stats(steps, start, stop):
@@ -72,11 +79,88 @@ def table(columns, rows):
     return f"<div class='table'><table><thead><tr>{heading}</tr></thead><tbody>{body}</tbody></table></div>"
 
 
+def format_gib(value):
+    return format_number(value / 1024**3 if value is not None else None, 2)
+
+
+def memory_table(rows):
+    names = {"step_start": "Step start", "before_update": "Before update", "step_end": "Step end", "oom": "At OOM"}
+    metrics = (
+        ("free_bytes", "Device free"), ("total_bytes", "Device total"),
+        ("allocated_bytes", "Allocated"), ("reserved_bytes", "Reserved"),
+        ("peak_allocated_bytes", "Peak allocated"), ("peak_reserved_bytes", "Peak reserved"),
+    )
+    data = [
+        (rank, names[point], *(format_gib(sample[key]) for key, _ in metrics))
+        for rank, row in sorted(rows.items())
+        for point, sample in row.get("memory", {}).items()
+    ]
+    return table(("Rank", "Sample", *(f"{label} GiB" for _, label in metrics)), data) if data else ""
+
+
+def memory_summary(steps, failures):
+    summary = defaultdict(dict)
+
+    def update(rank, row):
+        stats = summary[rank]
+        samples = list(row.get("memory", {}).values())
+        if not samples and row.get("peak_allocated_bytes"):
+            # Older reports recorded only the allocator's lifetime allocated peak.
+            samples = [{"peak_allocated_bytes": row["peak_allocated_bytes"]}]
+        for sample in samples:
+            for key in ("peak_allocated_bytes", "peak_reserved_bytes"):
+                if key in sample and sample[key] > stats.get(key, -1):
+                    stats[key] = sample[key]
+            free = sample.get("free_bytes")
+            if free is not None and free < stats.get("free_bytes", float("inf")):
+                stats["free_bytes"] = free
+                stats["low_step"] = row["step"]
+
+    for ranks in steps.values():
+        for rank, row in ranks.items():
+            update(rank, row)
+    for rank, row in failures:
+        update(rank, row)
+    data = [
+        (rank, format_gib(stats.get("free_bytes")), stats.get("low_step", "—"),
+         format_gib(stats.get("peak_allocated_bytes")), format_gib(stats.get("peak_reserved_bytes")))
+        for rank, stats in sorted(summary.items()) if stats
+    ]
+    columns = ("Rank", "Lowest sampled device free GiB", "Step", "Peak allocated GiB", "Peak reserved GiB")
+    return table(columns, data) if data else "<p>No GPU memory samples were recorded.</p>"
+
+
+def failure_details(directory, failures):
+    details = []
+    for rank, row in sorted(failures, key=lambda failure: (failure[1]["step"], failure[0])):
+        step = row["step"]
+        phase = escape(row["phase"])
+        microbatch = row.get("microbatch")
+        where = f"Step {step} · rank {rank} · {phase}"
+        if microbatch is not None:
+            where += f" · microbatch {microbatch} (zero-based)"
+        snapshot = row.get("snapshot")
+        link = ""
+        if snapshot and Path(snapshot).name == snapshot and (directory / snapshot).is_file():
+            link = f"<p><a href='{quote(snapshot)}'>Allocator snapshot</a></p>"
+        diagnostics = "".join(f"<p>{escape(row[key])}</p>" for key in ("memory_error", "snapshot_error") if key in row)
+        trace = ""
+        if row.get("captured"):
+            trace = f"<p><a href='#traces'>Trace</a> · NVTX <code>train/step {step} rank {rank}</code></p>"
+        details.append(
+            f"<details open><summary>{where}</summary><pre>{escape(row['message'])}</pre>"
+            f"{memory_table({rank: row})}{diagnostics}{link}{trace}</details>"
+        )
+    return "".join(details) or "<p>No out-of-memory failures were recorded.</p>"
+
+
 def render_report(directory, baseline, warmup_steps):
-    run, metadata, steps = read_run(directory)
+    run, metadata, all_steps, failures = read_run(directory)
+    steps = complete_steps(run, all_steps)
     baseline_run, baseline_steps = (None, {})
     if baseline:
-        baseline_run, _, baseline_steps = read_run(baseline)
+        baseline_run, _, baseline_rows, _ = read_run(baseline)
+        baseline_steps = complete_steps(baseline_run, baseline_rows)
     start, stop = run["start_step"] + warmup_steps, run["end_step"]
     if baseline_run:
         start = max(start, baseline_run["start_step"] + warmup_steps)
@@ -136,7 +220,6 @@ def render_report(directory, baseline, warmup_steps):
         phase_names = sorted({phase for row in ranks.values() for phase in row["phase_wall_ms"]})
         rank_rows = [
             (rank, format_number(row["loop_ms"]), format_number(row["update_ms"]),
-             format_number(row["peak_allocated_bytes"] / 1024**3, 2),
              *(format_number(row["phase_wall_ms"].get(phase)) for phase in phase_names))
             for rank, row in sorted(ranks.items())
         ]
@@ -145,12 +228,12 @@ def render_report(directory, baseline, warmup_steps):
             if step in captures else ""
         )
         rank_table = table(
-            ("Rank", "Loop ms", "Update ms", "Peak allocated GiB", *(f"{phase} ms" for phase in phase_names)),
+            ("Rank", "Loop ms", "Update ms", *(f"{phase} ms" for phase in phase_names)),
             rank_rows,
         )
         details.append(
             f"<details id='step-{step}'><summary>Step {step} · {latencies[step]:,.1f} ms · "
-            f"slowest rank {slowest}</summary>{trace}{rank_table}</details>"
+            f"slowest rank {slowest}</summary>{trace}{rank_table}{memory_table(ranks)}</details>"
         )
 
     expected = run["end_step"] - run["start_step"] + 1
@@ -167,7 +250,7 @@ def render_report(directory, baseline, warmup_steps):
     trace_links = "".join(f"<li><a href='{quote(path.name)}'>{escape(path.name)}</a></li>" for path in traces)
     if trace_links:
         trace_content = f"<p>Open the capture in Nsight Systems and search for the NVTX label shown on a captured step.</p><ul>{trace_links}</ul>"
-    elif captures:
+    elif captures or any(row.get("captured") for _, row in failures):
         trace_content = "<p>Captured steps were marked. Place the .nsys-rep in this directory and regenerate the report.</p>"
     else:
         trace_content = "<p>No capture was recorded.</p>"
@@ -181,7 +264,6 @@ def render_report(directory, baseline, warmup_steps):
     if baseline_run:
         config["baseline"] = baseline_run
     config_text = escape(json.dumps(config, indent=2))
-    peak = max((row["peak_allocated_bytes"] for ranks in steps.values() for row in ranks.values()), default=0)
     return f"""<!doctype html>
 <html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Base training performance</title>
@@ -202,7 +284,15 @@ summary {{ cursor: pointer; padding-block: .35rem; }}
 </style>
 <h1>Base training performance</h1>
 <p>{escape(coverage)} Training loop throughput was <strong>{format_number(loop_rate, 0)} tokens/s</strong>,
-including periodic work and any capture overhead. Peak GPU memory allocated was {format_number(peak / 1024**3, 2)} GiB.</p>
+including periodic work and any capture overhead.</p>
+<section>
+<h2>GPU memory by rank</h2>
+<p>Device free memory is sampled at step start, before the training update, at step end, and on a recorded OOM.
+Allocated and reserved memory are PyTorch allocator counters. New telemetry resets allocator peaks at step start.
+The lowest sampled free value can miss a dip between samples.</p>
+{memory_summary(all_steps, failures)}
+</section>
+<section><h2>CUDA out-of-memory failures</h2>{failure_details(directory, failures)}</section>
 <section>
 <h2>Steady-state optimizer updates</h2>
 <p>Uses the longest update per step across ranks and excludes the first {warmup_steps} updates and any captured steps.

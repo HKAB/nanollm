@@ -57,7 +57,7 @@ from nanollm.dataloader import sft_loader, sft_pretokenized_loader
 from nanovllm import EngineConfig, LLMEngine, SamplingParams
 from nanollm.flash_attention import HAS_FA3
 from nanollm.loss_eval import evaluate_loss
-from nanollm.memory_preflight import check_cuda_memory, reclaim_cuda_cache
+from nanollm.cuda_memory import reclaim_cuda_cache
 from scripts.chat_eval import run_chat_eval
 from tasks.sft.registry import CHAT_TASKS, CHAT_TASKS_BY_NAME
 
@@ -125,10 +125,6 @@ parser.add_argument(
     default=-1,
     help="save checkpoints every N steps (-1 = only at end)",
 )
-parser.add_argument(
-    "--memory-check-only", action="store_true",
-    help="run one CUDA training update and check enabled eval/sampling workloads, then exit without saving",
-)
 parser.add_argument("--no-compile", action="store_true", help="disable torch.compile")
 add_checkpoint_retention_arg(parser)
 args = parser.parse_args()
@@ -140,8 +136,6 @@ user_config = vars(args).copy()
 # -----------------------------------------------------------------------------
 
 device_type = autodetect_device_type() if args.device_type == "" else args.device_type
-if args.memory_check_only and device_type != "cuda":
-    parser.error("--memory-check-only requires CUDA")
 ddp, ddp_rank, ddp_local_rank, ddp_world_size, device = compute_init(device_type)
 master_process = ddp_rank == 0
 print0(f"COMPUTE_DTYPE: {COMPUTE_DTYPE} ({COMPUTE_DTYPE_REASON})")
@@ -311,8 +305,6 @@ step = 0
 
 
 eval_steps = max(1, args.eval_tokens // world_tokens_per_fwdbwd)
-if device_type == "cuda":
-    print0("CUDA memory preflight | first training update", flush=True)
 
 
 def run_validation(steps):
@@ -334,7 +326,7 @@ def build_chatcore_engine():
     )
 
 
-def run_samples(*, preflight=False):
+def run_samples():
     sample_conversations = [
         {
             "messages": [
@@ -379,51 +371,13 @@ def run_samples(*, preflight=False):
                 SamplingParams(
                     max_tokens=args.sample_max_tokens,
                     temperature=0.0,
-                    ignore_eos=preflight,
                 ),
             )
-            if not preflight:
-                for index, sample in enumerate(samples, 1):
-                    completion = tokenizer.decode(sample.output_token_ids)
-                    print0(f"Step {step:05d} | sample {index}: {completion}")
+            for index, sample in enumerate(samples, 1):
+                completion = tokenizer.decode(sample.output_token_ids)
+                print0(f"Step {step:05d} | sample {index}: {completion}")
     finally:
         model.train()
-
-
-def run_memory_preflight():
-    # SFT always validates at the end, even when periodic validation is disabled.
-    with check_cuda_memory(device, "validation loss", "Reduce --device-batch-size or --max-seq-len."):
-        run_validation(1)
-    if args.chatcore_every > 0:
-        phase = "ChatCORE" if args.memory_check_only else "ChatCORE smoke batch per task"
-        with check_cuda_memory(
-            device, phase,
-            "Reduce --chatcore-batch-size or adjust --inference-kv-cache-gib.",
-        ):
-            model.eval()
-            try:
-                with build_chatcore_engine() as engine:
-                    for task in CHAT_TASKS:
-                        limit = task.periodic_limit
-                        if not args.memory_check_only:
-                            limit = min(limit, args.chatcore_batch_size * ddp_world_size)
-                        run_chat_eval(
-                            task.name, model, tokenizer, engine,
-                            batch_size=args.chatcore_batch_size,
-                            max_problems=limit,
-                            shuffle=True, seed=42,
-                        )
-            finally:
-                model.train()
-    if args.sample_every > 0 and master_process:
-        with check_cuda_memory(
-            device, "sampling",
-            "Reduce --sample-max-tokens or disable sampling with --sample-every -1.",
-        ):
-            run_samples(preflight=True)
-    if ddp:
-        dist.barrier()
-    print0("CUDA memory preflight passed", flush=True)
 
 
 while True:
@@ -436,7 +390,7 @@ while True:
         last_step = bool(last_step_tensor.item())
 
     # Validation loss
-    if not args.memory_check_only and (last_step or (args.eval_every > 0 and step % args.eval_every == 0)):
+    if last_step or (args.eval_every > 0 and step % args.eval_every == 0):
         val_loss = run_validation(eval_steps)
         last_val_loss = val_loss
         print0(f"Step {step:05d} | val loss: {val_loss:.4f}")
@@ -455,7 +409,7 @@ while True:
     should_save = last_step or (
         step > 0 and args.save_every > 0 and step % args.save_every == 0
     )
-    if should_save and not args.memory_check_only:
+    if should_save:
         checkpoint_dir = os.path.join(base_dir, "chatsft_checkpoints", f"step_{step:05d}")
         save_checkpoint(
             checkpoint_dir, step,
@@ -485,13 +439,6 @@ while True:
             prune_checkpoints(os.path.dirname(checkpoint_dir), args.max_checkpoints, step_directories=True)
         if ddp:
             dist.barrier()
-
-    if device_type == "cuda" and step == 1 and (args.memory_check_only or not last_step):
-        run_memory_preflight()
-        if args.memory_check_only:
-            wandb_run.finish()
-            compute_cleanup()
-            raise SystemExit(0)
 
     # ChatCORE metric
     if args.chatcore_every > 0 and (last_step or (step > 0 and step % args.chatcore_every == 0)):
