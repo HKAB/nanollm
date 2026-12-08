@@ -18,6 +18,7 @@ import gc
 import json
 import math
 import time
+from dataclasses import asdict
 from contextlib import contextmanager, nullcontext
 
 import torch
@@ -41,7 +42,9 @@ if hasattr(dynamo_config, "cache_size_limit"):
 
 from nanollm.checkpoint_manager import (
     add_checkpoint_retention_arg,
+    build_model,
     load_checkpoint,
+    load_optimizer_state,
     load_pretrained_hf,
     prune_checkpoints,
     save_checkpoint,
@@ -66,6 +69,7 @@ from nanollm.dataloader import (
 from nanovllm import EngineConfig, LLMEngine, SamplingParams
 from nanollm.report import get_report
 from nanollm.flash_attention import HAS_FA3
+from nanollm.models.inkling import INKLING_ARCHITECTURE, InklingConfig, InklingModel
 from nanollm.loss_eval import evaluate_loss
 from nanollm.models.qwen import Linear, Qwen3_5Model
 from nanollm.profiler import CudaModuleProfiler, CudaModuleRanges
@@ -118,7 +122,7 @@ parser.add_argument(
          "or every Nth MoE block for Ling/LingMa",
 )
 parser.add_argument("--moe-bias-update-rate", type=float, default=1e-3, help="loss-free MoE expert-bias update rate (Ling default: 1e-3; 0 disables)")
-parser.add_argument("--moe-backend", type=str, default="auto", choices=["auto", "torch", "transformer_engine"], help="Ling routed-expert backend (auto uses Transformer Engine on CUDA when installed)")
+parser.add_argument("--moe-backend", type=str, default="auto", choices=["auto", "torch", "transformer_engine", "grouped_mm"], help="Routed-expert backend (Transformer Engine for Ling, grouped_mm for Inkling)")
 parser.add_argument("--linear-cross-entropy-backend", type=str, default="auto", choices=["auto", "torch", "liger"], help="Qwen and Ling training loss backend (auto uses Liger on CUDA when installed, otherwise PyTorch)")
 parser.add_argument("--timing-every", type=int, default=0, help="print lightweight CUDA phase/component timings every N training steps (0 disables)")
 parser.add_argument("--profile-module", action="append", default=[], metavar="LABEL=GLOB", help="aggregate first-microbatch CUDA forward time by module name glob or type:ClassGlob; repeatable")
@@ -126,7 +130,7 @@ parser.add_argument("--perf", action="store_true", help="write per-rank performa
 parser.add_argument("--profile-start-step", type=int, help="first zero-based optimizer step to capture with Nsight Systems")
 parser.add_argument("--profile-steps", type=int, default=5, help="number of consecutive steps to capture with --profile-start-step")
 parser.add_argument("--no-compile", action="store_true", help="disable torch.compile (useful for debugging or unsupported hardware)")
-parser.add_argument("--logit-softcap", type=float, default=0.0, help="tanh softcap applied to logits before cross-entropy loss (0 = disabled, 15-30 typical)")
+parser.add_argument("--logit-softcap", type=float, default=0.0, help="tanh softcap applied before cross-entropy loss (0 uses the model default)")
 parser.add_argument("--resume-from-step", type=int, default=-1, help="resume training from this step (-1 = disable)")
 # Evaluation
 parser.add_argument("--eval-every", type=int, default=250, help="evaluate val loss every N steps (-1 = disable)")
@@ -140,9 +144,13 @@ parser.add_argument("--model-tag", type=str, default=None, help="override model 
 parser.add_argument(
     "--pretrained-model-path",
     type=str,
-    required=True,
     help="path or HF repo id of pretrained model/tokenizer",
 )
+parser.add_argument(
+    "--inkling", action="store_true", help="train the Inkling MoE preset from scratch",
+)
+parser.add_argument("--inkling-config", help="JSON overrides for InklingConfig")
+parser.add_argument("--inkling-tokenizer", help="Inkling tokenizer directory or HF repository")
 parser.add_argument(
     "--gemma-tokenizer-path", "--gemma-model-path",
     help="Gemma 4 tokenizer directory or HF repo ID. Enables Qwen-Ma or LingMa.",
@@ -150,6 +158,19 @@ parser.add_argument(
 parser.add_argument("--dataset-root", type=str, required=True, help="root of merged flat shards (output of pretokenize_and_merge.py)")
 add_checkpoint_retention_arg(parser)
 args = parser.parse_args()
+if args.inkling:
+    if args.moe_backend == "transformer_engine":
+        parser.error("Inkling uses --moe-backend grouped_mm for grouped CUDA expert dispatch")
+    if args.pretrained_model_path or args.gemma_tokenizer_path:
+        parser.error("--inkling initializes from scratch and uses --inkling-tokenizer")
+    if args.resume_from_step < 0 and not args.inkling_tokenizer:
+        parser.error("--inkling-tokenizer is required for a new Inkling run")
+    if args.resume_from_step >= 0 and (args.inkling_config or args.inkling_tokenizer):
+        parser.error("Inkling resume uses the checkpoint configuration and tokenizer")
+elif not args.pretrained_model_path or args.inkling_config or args.inkling_tokenizer:
+    parser.error("standard pretraining requires --pretrained-model-path and Inkling options require --inkling")
+if args.moe_backend == "grouped_mm" and not args.inkling:
+    parser.error("--moe-backend grouped_mm requires --inkling")
 if args.gradient_checkpointing_interval < 1:
     parser.error("--gradient-checkpointing-interval must be at least 1")
 if args.gradient_checkpointing_interval != 1 and not args.gradient_checkpointing:
@@ -219,15 +240,52 @@ else:
 # -----------------------------------------------------------------------------
 # Initialize the Model
 
-# Load the pretrained model
-print0(f"Loading pretrained model from: {args.pretrained_model_path}")
-model, tokenizer, meta_data_loaded = load_pretrained_hf(
-    args.pretrained_model_path,
-    device,
-    phase="train",
-    moe_backend=args.moe_backend,
-    gemma_tokenizer_path=args.gemma_tokenizer_path,
-)
+base_dir = get_base_dir()
+default_tag = "inkling_moe" if args.inkling else "pretrained_0.8B"
+output_dirname = args.model_tag or default_tag
+checkpoint_dir = os.path.join(base_dir, "base_checkpoints", output_dirname)
+resuming = args.resume_from_step != -1
+if args.inkling and resuming:
+    model, tokenizer, meta_data = build_model(checkpoint_dir, args.resume_from_step, device, "train")
+    if not isinstance(model, InklingModel):
+        parser.error("--inkling requires an Inkling MoE checkpoint")
+    if args.max_seq_len > model.config.context_length:
+        parser.error("--max-seq-len exceeds the Inkling checkpoint context length")
+    optimizer_data = load_optimizer_state(
+        "base", "cpu" if args.optimizer_state_offload else device, ddp_rank,
+        model_tag=output_dirname, step=args.resume_from_step,
+    )
+    if optimizer_data is None:
+        raise FileNotFoundError(f"Missing optimizer shard for Inkling resume in {checkpoint_dir}")
+    meta_data_loaded = meta_data
+elif args.inkling:
+    overrides = {}
+    if args.inkling_config:
+        with open(args.inkling_config, encoding="utf-8") as handle:
+            overrides = json.load(handle)
+    overrides.setdefault("context_length", args.max_seq_len)
+    config = InklingConfig(**overrides)
+    if args.max_seq_len > config.context_length:
+        parser.error("--max-seq-len exceeds the configured Inkling context length")
+    tokenizer = get_tokenizer(args.inkling_tokenizer, config.architectures)
+    if max(tokenizer.tokenizer.get_vocab().values()) >= config.vocab_size:
+        parser.error("the tokenizer has token IDs outside the configured Inkling vocabulary")
+    with torch.device("meta"):
+        model = InklingModel(config)
+    model.to_empty(device=device)
+    model.init_weights()
+    meta_data_loaded = {"model_config": asdict(config)}
+else:
+    print0(f"Loading pretrained model from: {args.pretrained_model_path}")
+    model, tokenizer, meta_data_loaded = load_pretrained_hf(
+        args.pretrained_model_path,
+        device,
+        phase="train",
+        moe_backend=args.moe_backend,
+        gemma_tokenizer_path=args.gemma_tokenizer_path,
+    )
+if args.inkling:
+    print0(f"Inkling MoE backend: {model.set_moe_backend(args.moe_backend)}")
 model_config_kwargs = meta_data_loaded["model_config"]
 print0(f"Model config:\n{json.dumps(model_config_kwargs, indent=2)}")
 
@@ -236,11 +294,7 @@ vocab_size = tokenizer.get_vocab_size()
 print0(f"Vocab size: {vocab_size:,}")
 
 # If we are resuming, overwrite the model parameters with those of the checkpoint
-base_dir = get_base_dir()
-output_dirname = args.model_tag if args.model_tag else "pretrained_0.8B"
-checkpoint_dir = os.path.join(base_dir, "base_checkpoints", output_dirname)
-resuming = args.resume_from_step != -1
-if resuming:
+if resuming and not args.inkling:
     print0(f"Resuming optimization from step {args.resume_from_step}")
     model_data, optimizer_data, meta_data = load_checkpoint(
         checkpoint_dir,
@@ -288,6 +342,8 @@ if set_linear_cross_entropy_backend is not None:
         args.linear_cross_entropy_backend,
         softcap=args.logit_softcap,
     )
+    if args.inkling:
+        model_config_kwargs["logit_softcap"] = model.logit_softcap
 elif args.linear_cross_entropy_backend == "liger":
     raise ValueError(
         f"{type(model).__name__} does not support the Liger linear cross entropy backend"
@@ -605,6 +661,21 @@ def run_samples():
     ) // sample_block_size
     model.eval()
     try:
+        if isinstance(orig_model, InklingModel):
+            with disable_fp8(orig_model), torch.inference_mode():
+                for prompt in tokenized_prompts:
+                    tokens = list(prompt)
+                    if not tokens:
+                        tokens.append(tokenizer.get_bos_token_id())
+                    remaining = orig_model.config.context_length - len(tokens)
+                    for _ in range(min(sample_max_tokens, remaining)):
+                        idx = torch.tensor([tokens], device=device)
+                        token = orig_model(idx, logit_positions=-1).argmax(-1).item()
+                        tokens.append(token)
+                        if token in tokenizer.get_eos_token_ids():
+                            break
+                    print0(tokenizer.decode(tokens))
+            return
         with disable_fp8(orig_model), LLMEngine(
             orig_model, tokenizer, EngineConfig(
                 max_num_seqs=1,
@@ -641,8 +712,8 @@ while True:
         trace_range = torch.cuda.nvtx.range
         if isinstance(orig_model, Qwen3_5Model):
             orig_model.trace_fused_loss = True
-            if args.no_compile:
-                module_ranges = CudaModuleRanges(orig_model.profiling_modules())
+        if args.no_compile and hasattr(orig_model, "profiling_modules"):
+            module_ranges = CudaModuleRanges(orig_model.profiling_modules())
     if captured:
         torch.cuda.nvtx.range_push(f"train/step {step} rank {ddp_rank}")
     if perf:

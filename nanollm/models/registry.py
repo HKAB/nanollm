@@ -4,11 +4,19 @@ from nanollm.tokenizers.gemma4_tokenizer import Gemma4Tokenizer
 
 from nanollm.tokenizers.qwen_tokenizer import QwenTokenizer
 from nanollm.tokenizers.ling_tokenizer import LingTokenizer
+from nanollm.tokenizers.inkling_tokenizer import InklingTokenizer
 
+from .inkling import INKLING_ARCHITECTURE, InklingConfig, InklingModel
 from .ling import Ling3Model, Ling3ModelConfig
 from .qwen import Qwen3_5Model, Qwen3_5ModelConfig
 
 MODEL_REGISTRY = {
+    INKLING_ARCHITECTURE: {
+        "model_class": InklingModel,
+        "config_class": InklingConfig,
+        "tokenizer_class": InklingTokenizer,
+        "config_mapper": "inkling_native",
+    },
     "Qwen3_5ForConditionalGeneration": {
         "model_class": Qwen3_5Model,
         "config_class": Qwen3_5ModelConfig,
