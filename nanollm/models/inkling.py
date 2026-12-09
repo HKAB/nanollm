@@ -133,6 +133,7 @@ class InklingAttention(nn.Module):
     def __init__(self, cfg, local):
         super().__init__()
         self.cfg = cfg
+        self.use_sdpa = False
         self.local = local
         width = cfg.n_heads * cfg.head_dim
         kv = cfg.n_kv_groups * cfg.head_dim
@@ -169,8 +170,44 @@ class InklingAttention(nn.Module):
         rel = (rel.to(q.dtype) @ self.rel_basis.to(q.dtype)).transpose(1, 2)
         sinks = self.sink_proj(q_input).transpose(1, 2).unsqueeze(-1)
 
-        out = self._attend(q, k, v, rel, sinks, segments)
+        attend = self._attend_sdpa if self.use_sdpa else self._attend
+        out = attend(q, k, v, rel, sinks, segments)
         return self.o_proj((out.float() * self.output_gate(q_input).float().sigmoid()).to(out.dtype))
+
+    @torch.compiler.disable
+    def _attend_sdpa(self, q, k, v, rel, sinks, segments):
+        # A zero key/value with the sink logit as bias contributes only to the
+        # softmax denominator. Keep relative bias differentiable for training.
+        from torch.nn.attention import SDPBackend, sdpa_kernel
+
+        length = q.size(2)
+        offsets = torch.arange(length, device=q.device)
+        chunks = []
+        # Bound bias storage per call for longer contexts and narrow windows.
+        tile = min(1024, self.cfg.sliding_window) if self.local else 1024
+        backend = SDPBackend.EFFICIENT_ATTENTION if q.is_cuda else SDPBackend.MATH
+        with sdpa_kernel(backend):
+            for start in range(0, length, tile):
+                end = min(start + tile, length)
+                left = max(0, start - self.cfg.sliding_window + 1) if self.local else 0
+                distance = offsets[start:end, None] - offsets[None, left:end]
+                extent = rel.size(-1)
+                indices = distance.clamp(0, extent - 1).expand(*q.shape[:2], -1, -1)
+                bias = rel[:, :, start:end].gather(-1, indices).masked_fill(distance >= extent, 0)
+                keep = distance >= 0
+                if self.local:
+                    keep = keep & (distance < self.cfg.sliding_window)
+                if segments is not None:
+                    keep = keep & (segments[:, None, start:end, None] == segments[:, None, None, left:end])
+                bias = torch.cat((bias.masked_fill(~keep, -torch.inf), sinks[:, :, start:end]), -1)
+                # Efficient SDPA requires aligned row strides for a trainable bias.
+                width = bias.size(-1)
+                bias = F.pad(bias, (0, -width % 16))[..., :width]
+                chunks.append(F.scaled_dot_product_attention(
+                    q[:, :, start:end], F.pad(k[:, :, left:end], (0, 0, 0, 1)),
+                    F.pad(v[:, :, left:end], (0, 0, 0, 1)), attn_mask=bias,
+                ))
+        return torch.cat(chunks, dim=2).transpose(1, 2).flatten(-2)
 
     @torch.compiler.disable
     def _attend(self, q, k, v, rel, sinks, segments):

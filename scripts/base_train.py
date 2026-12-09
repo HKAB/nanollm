@@ -123,6 +123,7 @@ parser.add_argument(
          "or every Nth MoE block for Ling/LingMa",
 )
 parser.add_argument("--moe-bias-update-rate", type=float, default=1e-3, help="loss-free MoE expert-bias update rate (Ling default: 1e-3; 0 disables)")
+parser.add_argument("--inkling-sdpa", action="store_true", help="use fused CUDA efficient attention with trainable Inkling bias and sinks")
 parser.add_argument("--moe-backend", type=str, default="auto", choices=["auto", "torch", "transformer_engine", "grouped_mm"], help="Routed-expert backend (Transformer Engine for Ling, grouped_mm for Inkling)")
 parser.add_argument("--linear-cross-entropy-backend", type=str, default="auto", choices=["auto", "torch", "liger"], help="Qwen and Ling training loss backend (auto uses Liger on CUDA when installed, otherwise PyTorch)")
 parser.add_argument("--timing-every", type=int, default=0, help="print lightweight CUDA phase/component timings every N training steps (0 disables)")
@@ -316,6 +317,13 @@ if resuming and not args.inkling:
     )
     model.load_state_dict(model_data, strict=True, assign=True)
     del model_data # free up this memory after the copy
+
+if args.inkling_sdpa:
+    if not args.inkling:
+        parser.error("--inkling-sdpa requires --inkling")
+    for block in model.transformer.h:
+        block.attn.use_sdpa = True
+    print0("Inkling SDPA attention enabled")
 
 # Gradient checkpointing (must be set before torch.compile)
 if args.gradient_checkpointing:

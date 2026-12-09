@@ -38,8 +38,7 @@ cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../../.."
 export WANDB_MODE="${WANDB_MODE:-offline}"
 export PYTORCH_ALLOC_CONF=expandable_segments:True
 
-# First run on 8× H100 80 GB. Use Liger for the 200K vocabulary and
-# checkpoint every layer visit. Increase context or microbatch after profiling.
+# Defaults match the measured compiled run on 8× H100 80 GB.
 printf 'Inkling launch: %s ranks, %s tokens/update, %s updates\n' \
     "$NPROC_PER_NODE" "$total_batch_size" "$NUM_ITERATIONS"
 
@@ -65,9 +64,7 @@ exec torchrun \
     --warmup-steps 20 \
     --optimizer muon \
     --moe-backend grouped_mm \
-    --gradient-checkpointing \
-    --no-compile \
-    --linear-cross-entropy-backend liger \
+    --linear-cross-entropy-backend torch \
     --weight-decay 0.1 \
     --final-lr-frac 0.1 \
     --eval-every 50 \

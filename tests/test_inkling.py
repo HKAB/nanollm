@@ -237,3 +237,31 @@ def test_mini_teacher_slice_initializes_all_weights(tmp_path):
     assert (model.transformer.h[1].mlp.down_proj == 2).all()
     gate = model.transformer.h[cfg.core_start].message_gates[0]
     assert gate.down.weight[0, cfg.emb_dim] == teacher_width
+
+
+@pytest.mark.parametrize("local", [False, True])
+@pytest.mark.parametrize("packed", [False, True])
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+def test_sdpa_attention_and_gradients(local, packed, device):
+    from nanollm.models.inkling import InklingAttention
+
+    if device == "cuda" and (not torch.cuda.is_available() or not torch.cuda.is_bf16_supported()):
+        pytest.skip("requires BF16 CUDA")
+    torch.manual_seed(7)
+    cfg = tiny_config()
+    cfg.head_dim = 64
+    attention = InklingAttention(cfg, local)
+    dtype = torch.bfloat16 if device == "cuda" else torch.float32
+    inputs = [
+        torch.randn(2, cfg.n_heads, 13, width, device=device, dtype=dtype, requires_grad=True)
+        for width in (cfg.head_dim, cfg.head_dim, cfg.head_dim, cfg.rel_extent, 1)
+    ]
+    segments = torch.arange(26, device=device).reshape(2, 13) // 5 if packed else None
+    expected = attention._attend(*inputs, segments)
+    actual = attention._attend_sdpa(*inputs, segments)
+    upstream = torch.randn_like(expected)
+    tolerance = dict(atol=0.04, rtol=0.04) if device == "cuda" else dict(atol=4e-6, rtol=2e-5)
+    torch.testing.assert_close(actual, expected, **tolerance)
+    for grad, ref in zip(torch.autograd.grad(actual, inputs, upstream),
+                         torch.autograd.grad(expected, inputs, upstream)):
+        torch.testing.assert_close(grad, ref, **tolerance)
