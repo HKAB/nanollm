@@ -647,8 +647,11 @@ eval_steps = args.eval_tokens // world_tokens_per_fwdbwd
 def run_validation(steps):
     model.eval()
     try:
-        with disable_fp8(model):
-            return evaluate_loss(model, build_val_loader(), steps)
+        # Inkling validation uses a distinct loss reduction and can reuse eager
+        # weights without compiling a second large graph at step zero.
+        eval_model = orig_model if isinstance(orig_model, InklingModel) else model
+        with disable_fp8(eval_model):
+            return evaluate_loss(eval_model, build_val_loader(), steps)
     finally:
         model.train()
 

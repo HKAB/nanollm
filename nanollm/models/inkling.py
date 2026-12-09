@@ -169,7 +169,14 @@ class InklingAttention(nn.Module):
         rel = (rel.to(q.dtype) @ self.rel_basis.to(q.dtype)).transpose(1, 2)
         sinks = self.sink_proj(q_input).transpose(1, 2).unsqueeze(-1)
 
+        out = self._attend(q, k, v, rel, sinks, segments)
+        return self.o_proj((out.float() * self.output_gate(q_input).float().sigmoid()).to(out.dtype))
+
+    @torch.compiler.disable
+    def _attend(self, q, k, v, rel, sinks, segments):
+        # Keep signed distance indexing outside Inductor's symbolic stride simplifier.
         # Limit the score tile size and the keys seen by sliding layers.
+        cfg = self.cfg
         length = q.size(2)
         offsets = torch.arange(length, device=q.device)
         chunks = []
@@ -191,8 +198,7 @@ class InklingAttention(nn.Module):
             scores = (scores / sqrt(cfg.head_dim) + bias).masked_fill(~keep, -torch.inf)
             probs = torch.cat((scores, sinks[:, :, start:end]), dim=-1).softmax(-1, dtype=torch.float32)
             chunks.append(probs[..., :-1].to(q.dtype) @ v[:, :, left:end])
-        out = torch.cat(chunks, dim=2).transpose(1, 2).flatten(-2)
-        return self.o_proj((out.float() * self.output_gate(q_input).float().sigmoid()).to(out.dtype))
+        return torch.cat(chunks, dim=2).transpose(1, 2).flatten(-2)
 
 
 class InklingMoE(nn.Module):
@@ -224,6 +230,7 @@ class InklingMoE(nn.Module):
         return (gate_cap * (gate / gate_cap).tanh() * gate.sigmoid() *
                 up_cap * (up / up_cap).tanh()).to(gate_up.dtype)
 
+    @torch.compiler.disable
     def _forward_grouped(self, flat, indices, weights):
         # Like Ling's grouped path, permute once and run one GEMM per projection.
         # Sort flattened (token, route slot) pairs so repeated expert IDs form groups.
@@ -277,7 +284,7 @@ class InklingBlock(nn.Module):
     def forward(self, x, completed, positions, segments, message_queries=None, previous=None):
         messages = None if previous is None else mix_residuals(message_queries, previous[-1], previous[:-1]).unbind(-2)
         states = (x,) if self.attention_query is None else mix_residuals(self.attention_query, x, completed).unbind(-2)
-        states = states * 3 if self.local else states
+        states = states * 3 if len(states) == 1 else states
         if messages is not None:
             states = tuple(gate(state, msg) for gate, state, msg in zip(self.message_gates, states, messages))
         inputs = tuple(self.attn_norms[0 if self.local else i](state) for i, state in enumerate(states))
