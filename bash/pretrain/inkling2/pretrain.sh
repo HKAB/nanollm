@@ -63,6 +63,7 @@ exec torchrun \
     --warmdown-ratio 0.1 \
     --warmup-steps 20 \
     --optimizer muon \
+    --inkling-sdpa \
     --moe-backend grouped_mm \
     --linear-cross-entropy-backend torch \
     --weight-decay 0.1 \

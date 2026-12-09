@@ -268,6 +268,11 @@ class InklingMoE(nn.Module):
                 up_cap * (up / up_cap).tanh()).to(gate_up.dtype)
 
     @torch.compiler.disable
+    def _project_grouped(self, inputs, weight, offsets):
+        # Keep the variable-size expert GEMM opaque. Routing, the softcapped
+        # activation and the weighted merge can still fuse under torch.compile.
+        return self.grouped_mm(inputs, weight.to(inputs.dtype).transpose(1, 2), offs=offsets)
+
     def _forward_grouped(self, flat, indices, weights):
         # Like Ling's grouped path, permute once and run one GEMM per projection.
         # Sort flattened (token, route slot) pairs so repeated expert IDs form groups.
@@ -278,10 +283,8 @@ class InklingMoE(nn.Module):
         counts.scatter_add_(0, expert_ids, torch.ones_like(expert_ids, dtype=torch.int32))
         offsets = counts.cumsum(0, dtype=torch.int32)
         inputs = flat.index_select(0, rows)
-        gate_up = self.grouped_mm(inputs, self.gate_up_proj.to(flat.dtype).transpose(1, 2), offs=offsets)
-        out = self.grouped_mm(
-            self._activate(gate_up), self.down_proj.to(flat.dtype).transpose(1, 2), offs=offsets
-        )
+        gate_up = self._project_grouped(inputs, self.gate_up_proj, offsets)
+        out = self._project_grouped(self._activate(gate_up), self.down_proj, offsets)
         combined = torch.zeros_like(flat, dtype=torch.float32)
         combined.index_add_(0, rows, out.float() * weights.flatten()[order, None])
         return combined.to(flat.dtype)
