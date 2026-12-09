@@ -490,6 +490,10 @@ class DistMuonAdamW(MuonAdamW):
     def __init__(self, param_groups: list[dict], state_offload: bool = False):
         super().__init__(param_groups, state_offload=state_offload)
 
+    @staticmethod
+    def _shard_adamw_param(p, world_size):
+        return p.numel() >= 1024 and p.shape[0] % world_size == 0
+
     def initialize_state(self):
         """Eagerly initialize only the optimizer-state shard owned by this rank."""
         world_size = dist.get_world_size()
@@ -499,15 +503,10 @@ class DistMuonAdamW(MuonAdamW):
                 for p in params:
                     state = self.state[p]
                     state.setdefault("step", 0)
-                    if p.numel() < 1024:
-                        state_shape = p.shape
-                    else:
-                        if p.shape[0] % world_size != 0:
-                            raise ValueError(
-                                "Distributed AdamW requires parameter dimension 0 "
-                                f"({p.shape[0]}) to be divisible by world size ({world_size})"
-                            )
+                    if self._shard_adamw_param(p, world_size):
                         state_shape = (p.shape[0] // world_size, *p.shape[1:])
+                    else:
+                        state_shape = p.shape
                     for name in ("exp_avg", "exp_avg_sq"):
                         if name not in state:
                             state[name] = self._new_state_tensor(
@@ -563,13 +562,12 @@ class DistMuonAdamW(MuonAdamW):
         param_infos = {}
         for p in group['params']:
             grad = p.grad
-            if p.numel() < 1024:
-                # Small params: all_reduce (no scatter/gather needed)
+            if not self._shard_adamw_param(p, world_size):
+                # Small and uneven tensors use replicated state and an all-reduce.
                 future = dist.all_reduce(grad, op=dist.ReduceOp.AVG, async_op=True).get_future()
                 param_infos[p] = dict(future=future, grad_slice=grad, is_small=True)
             else:
                 # Large params: reduce_scatter
-                assert grad.shape[0] % world_size == 0, f"AdamW reduce_scatter requires shape[0] ({grad.shape[0]}) divisible by world_size ({world_size})"
                 rank_size = grad.shape[0] // world_size
                 grad_slice = torch.empty_like(grad[:rank_size])
                 future = dist.reduce_scatter_tensor(grad_slice, grad, op=dist.ReduceOp.AVG, async_op=True).get_future()

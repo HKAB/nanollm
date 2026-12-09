@@ -179,3 +179,27 @@ def test_distributed_eager_offload_initializes_rank_local_shards(monkeypatch):
         for value in state.values()
         if isinstance(value, torch.Tensor)
     )
+
+
+def test_distributed_adamw_replicates_uneven_vocab_rows(monkeypatch):
+    monkeypatch.setattr(optim_module.dist, "get_world_size", lambda: 8)
+    param = torch.nn.Parameter(torch.zeros(1030, 2))
+    param.grad = torch.ones_like(param)
+    group = dict(kind="adamw", params=[param], lr=1e-3, betas=(0.9, 0.95),
+                 eps=1e-8, weight_decay=0.0)
+    optimizer = DistMuonAdamW([group])
+    optimizer.initialize_state()
+    assert optimizer.state[param]["exp_avg"].shape == param.shape
+
+    class Work:
+        def get_future(self):
+            return None
+
+    def all_reduce(grad, **kwargs):
+        assert grad is param.grad
+        return Work()
+
+    monkeypatch.setattr(optim_module.dist, "all_reduce", all_reduce)
+    info = optimizer._reduce_adamw(group, world_size=8)["param_infos"][param]
+    assert info["is_small"]
+    assert info["grad_slice"] is param.grad

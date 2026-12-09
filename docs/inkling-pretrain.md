@@ -66,3 +66,44 @@ For a representative eager Nsight capture, use `--no-compile --profile-start-ste
 reports local attention, global attention, sparse MoE, and both
 post-sublayer convolutions separately. Ling's FlashAttention and KDA kernels
 do not model Inkling's input-dependent relative bias and attention sinks.
+
+## Initialize the 24-layer preset from Inkling 2 Mini
+
+Supply a local snapshot of the original Inkling 2 Mini release, including
+its tokenizer, config, safetensors index, and model shard. The base trainer
+uses the snapshot's tokenizer. Pretokenize the corpus with that tokenizer.
+
+```bash
+torchrun --nproc_per_node=8 -m scripts.base_train \
+    --inkling --inkling-teacher-path "$INKLING_SNAPSHOT" \
+    --model-tag inkling_moe_mini --dataset-root "$INKLING_SHARDS" \
+    --max-seq-len 2048 --device-batch-size 1 --total-batch-size 65536 \
+    --gradient-checkpointing --num-iterations 1000 --save-every 200
+```
+
+This preset has **2.950B total parameters**, **0.685B active parameters** under
+the one-visit counting convention, and **0.960B parameter applications** across
+all passes. The 24 layers, middle 12 repeated three times, vocabulary, and
+128 experts with top-8 routing match the teacher. The initializer keeps
+the first 1,024 of 2,304 residual channels, the first 256 of 1,152 intermediate
+channels in each expert, and the first three complete GQA groups (9 query
+heads and 3 KV heads). It dequantizes selected NVFP4 and MXFP8 expert slices
+in batches. The normal optimizer trains the resulting floating-point weights.
+
+To resume, keep `--model-tag inkling_moe_mini`, add `--resume-from-step STEP`,
+and omit `--inkling-teacher-path`. To train the same shape from scratch, use
+`--inkling-tokenizer` and an `--inkling-config` JSON with these overrides.
+
+```json
+{
+  "n_layers": 24,
+  "block_size": 6,
+  "core_start": 6,
+  "core_end": 18,
+  "n_heads": 9,
+  "n_kv_groups": 3,
+  "num_experts": 128,
+  "num_experts_per_tok": 8,
+  "moe_intermediate_size": 256
+}
+```

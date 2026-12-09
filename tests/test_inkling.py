@@ -129,3 +129,111 @@ def test_grouped_dispatch_matches_reference(device):
     torch.testing.assert_close(grouped_inputs.grad, inputs.grad, **tolerance)
     for expected_param, actual_param in zip(eager.parameters(), grouped.parameters()):
         torch.testing.assert_close(actual_param.grad, expected_param.grad, **tolerance)
+
+
+def test_mini_teacher_preset_counts():
+    from nanollm.inkling_init import inkling_mini_student_config
+
+    with torch.device("meta"):
+        model = InklingModel(inkling_mini_student_config({}))
+    assert model.config.execution_depth == 48
+    assert model.num_scaling_params() == {
+        "total": 2949894528, "active": 684970368, "loop_adjusted_active": 960219904,
+    }
+
+
+def test_mini_teacher_slice_initializes_all_weights(tmp_path):
+    import json
+
+    from safetensors.torch import save_file
+
+    from nanollm.inkling_init import initialize_from_inkling_mini
+
+    cfg = tiny_config()
+    model = InklingModel(cfg)
+    teacher_width = 16
+    tensors = {}
+
+    def add(key, shape):
+        tensors[key] = torch.ones(shape)
+
+    add("embed.weight", (cfg.vocab_size, teacher_width))
+    add("unembed.weight", (cfg.vocab_size, teacher_width))
+    for key in ("embed_norm.weight", "norm.weight", "attn_res.output_query"):
+        add(key, (teacher_width,))
+    for key in ("middle_cycle_cross_pass_queries", "middle_cycle_cross_pass_kv_queries"):
+        add(key, (2 * (cfg.core_end - cfg.core_start), teacher_width))
+
+    for idx, layer in enumerate(model.transformer.h):
+        root = f"layers.{idx}."
+        for name, attr in (
+            ("wq_du", "q_proj"), ("wk_dv", "k_proj"), ("wv_dv", "v_proj"),
+            ("wo_ud", "o_proj"), ("gate_attn", "output_gate"), ("wr_du", "rel_proj"),
+            ("attn_sink_proj", "sink_proj"),
+        ):
+            add(root + f"attn.{name}.weight", getattr(layer.attn, attr).weight.shape)
+        for name, attr in (("q_l2_clip.scale", "q_scale"), ("rel_l2_clip.scale", "rel_scale"),
+                           ("rel_logits_proj.proj", "rel_basis")):
+            add(root + "attn." + name, getattr(layer.attn, attr).shape)
+        for name, conv in (("attn_sconv", layer.attn_conv), ("mlp_sconv", layer.mlp_conv),
+                           ("attn.k_sconv", layer.attn.k_conv), ("attn.v_sconv", layer.attn.v_conv)):
+            channels, kernel = conv.weight.shape
+            if conv.dynamic is None:
+                add(root + name + ".weight", (channels, 1, kernel))
+            else:
+                add(root + name + ".static_w", (kernel, channels))
+                add(root + name + ".weight_proj", conv.dynamic.weight.shape)
+        for name in ("attn_norm", "q_input_norm", "k_input_norm", "v_input_norm", "mlp_norm"):
+            add(root + name + ".weight", (teacher_width,))
+        if idx:
+            add(f"attn_res.attn_queries.{idx - 1}", (len(layer.attn_norms), teacher_width))
+        add(f"attn_res.mlp_queries.{idx}", (teacher_width,))
+        if cfg.core_start <= idx < cfg.core_end:
+            for controller in ("attn", "k", "v", "mlp"):
+                key = root + f"controllers.{controller}."
+                down = torch.arange(2 * teacher_width).repeat(cfg.loop_gate_rank, 1).float()
+                tensors[key + "down_weight"] = down
+                for name in ("forget_weight", "gain_weight"):
+                    add(key + name, (teacher_width, cfg.loop_gate_rank))
+
+        add(root + "mlp.gate.weight", (cfg.num_experts, teacher_width))
+        add(root + "mlp.gate.bias", (cfg.num_experts,))
+        for name, rows in (("w13", 2 * cfg.moe_intermediate_size), ("w2", teacher_width)):
+            key = root + f"mlp.experts.{name}_weight"
+            if idx % 2:
+                tensors[key] = torch.full((cfg.num_experts, rows, 32), 2.).to(torch.float8_e4m3fn)
+                tensors[key + "_scale"] = torch.full((cfg.num_experts, rows, 1), 127, dtype=torch.uint8)
+            else:
+                packed = torch.full((cfg.num_experts, rows, 8), 0x22, dtype=torch.uint8)
+                if name == "w13":
+                    packed[:, 1::2] = 0x44
+                tensors[key] = packed
+                tensors[key + "_scale"] = torch.ones(cfg.num_experts, rows, 1).to(torch.float8_e4m3fn)
+                add(key + "_amax", (cfg.num_experts,))
+                add(key + "_outer_scale_denominator", (1,))
+
+    tensors = {"model.llm." + key: value for key, value in tensors.items()}
+    save_file(tensors, tmp_path / "model.safetensors")
+    (tmp_path / "model.safetensors.index.json").write_text(json.dumps({
+        "weight_map": dict.fromkeys(tensors, "model.safetensors")
+    }))
+    teacher = dict(hidden_size=teacher_width, num_hidden_layers=cfg.n_layers,
+                   n_layers_per_attn_res_block=cfg.block_size, head_dim=cfg.head_dim,
+                   unpadded_vocab_size=cfg.vocab_size, sconv_kernel_size=cfg.conv_kernel_size,
+                   d_rel=cfg.d_rel, n_routed_experts=cfg.num_experts, num_attention_heads=cfg.n_heads,
+                   num_key_value_heads=cfg.n_kv_groups, intermediate_size=cfg.moe_intermediate_size,
+                   sliding_window_size=cfg.sliding_window, rel_extent=cfg.rel_extent,
+                   loop_config=dict(core_start=cfg.core_start, core_end=cfg.core_end,
+                                    num_passes=cfg.num_passes, gate_rank=cfg.loop_gate_rank))
+    (tmp_path / "config.json").write_text(json.dumps({"text_config": teacher}))
+    with torch.no_grad():
+        for tensor in model.state_dict().values():
+            tensor.fill_(float("nan"))
+    initialize_from_inkling_mini(model, tmp_path)
+    assert all(t.isfinite().all() for t in model.state_dict().values())
+    layer = model.transformer.h[0].mlp
+    assert (layer.gate_up_proj[:, :cfg.moe_intermediate_size] == 1).all()
+    assert (layer.gate_up_proj[:, cfg.moe_intermediate_size:] == 2).all()
+    assert (model.transformer.h[1].mlp.down_proj == 2).all()
+    gate = model.transformer.h[cfg.core_start].message_gates[0]
+    assert gate.down.weight[0, cfg.emb_dim] == teacher_width

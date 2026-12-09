@@ -69,7 +69,8 @@ from nanollm.dataloader import (
 from nanovllm import EngineConfig, LLMEngine, SamplingParams
 from nanollm.report import get_report
 from nanollm.flash_attention import HAS_FA3
-from nanollm.models.inkling import INKLING_ARCHITECTURE, InklingConfig, InklingModel
+from nanollm.inkling_init import initialize_from_inkling_mini, inkling_mini_student_config
+from nanollm.models.inkling import InklingConfig, InklingModel
 from nanollm.loss_eval import evaluate_loss
 from nanollm.models.qwen import Linear, Qwen3_5Model
 from nanollm.profiler import CudaModuleProfiler, CudaModuleRanges
@@ -147,9 +148,10 @@ parser.add_argument(
     help="path or HF repo id of pretrained model/tokenizer",
 )
 parser.add_argument(
-    "--inkling", action="store_true", help="train the Inkling MoE preset from scratch",
+    "--inkling", action="store_true", help="train an Inkling MoE model",
 )
 parser.add_argument("--inkling-config", help="JSON overrides for InklingConfig")
+parser.add_argument("--inkling-teacher-path", help="local original Inkling 2 Mini snapshot for prefix-sliced initialization")
 parser.add_argument("--inkling-tokenizer", help="Inkling tokenizer directory or HF repository")
 parser.add_argument(
     "--gemma-tokenizer-path", "--gemma-model-path",
@@ -162,12 +164,14 @@ if args.inkling:
     if args.moe_backend == "transformer_engine":
         parser.error("Inkling uses --moe-backend grouped_mm for grouped CUDA expert dispatch")
     if args.pretrained_model_path or args.gemma_tokenizer_path:
-        parser.error("--inkling initializes from scratch and uses --inkling-tokenizer")
-    if args.resume_from_step < 0 and not args.inkling_tokenizer:
-        parser.error("--inkling-tokenizer is required for a new Inkling run")
-    if args.resume_from_step >= 0 and (args.inkling_config or args.inkling_tokenizer):
+        parser.error("--inkling uses --inkling-tokenizer or --inkling-teacher-path")
+    if args.resume_from_step < 0 and not (args.inkling_tokenizer or args.inkling_teacher_path):
+        parser.error("a new Inkling run requires --inkling-tokenizer or --inkling-teacher-path")
+    if args.inkling_tokenizer and args.inkling_teacher_path:
+        parser.error("teacher initialization uses the tokenizer in the snapshot")
+    if args.resume_from_step >= 0 and (args.inkling_config or args.inkling_tokenizer or args.inkling_teacher_path):
         parser.error("Inkling resume uses the checkpoint configuration and tokenizer")
-elif not args.pretrained_model_path or args.inkling_config or args.inkling_tokenizer:
+elif not args.pretrained_model_path or args.inkling_config or args.inkling_tokenizer or args.inkling_teacher_path:
     parser.error("standard pretraining requires --pretrained-model-path and Inkling options require --inkling")
 if args.moe_backend == "grouped_mm" and not args.inkling:
     parser.error("--moe-backend grouped_mm requires --inkling")
@@ -241,7 +245,9 @@ else:
 # Initialize the Model
 
 base_dir = get_base_dir()
-default_tag = "inkling_moe" if args.inkling else "pretrained_0.8B"
+default_tag = "pretrained_0.8B"
+if args.inkling:
+    default_tag = "inkling_moe_mini" if args.inkling_teacher_path else "inkling_moe"
 output_dirname = args.model_tag or default_tag
 checkpoint_dir = os.path.join(base_dir, "base_checkpoints", output_dirname)
 resuming = args.resume_from_step != -1
@@ -264,16 +270,20 @@ elif args.inkling:
         with open(args.inkling_config, encoding="utf-8") as handle:
             overrides = json.load(handle)
     overrides.setdefault("context_length", args.max_seq_len)
-    config = InklingConfig(**overrides)
+    config = (inkling_mini_student_config(overrides) if args.inkling_teacher_path
+              else InklingConfig(**overrides))
     if args.max_seq_len > config.context_length:
         parser.error("--max-seq-len exceeds the configured Inkling context length")
-    tokenizer = get_tokenizer(args.inkling_tokenizer, config.architectures)
+    tokenizer = get_tokenizer(args.inkling_teacher_path or args.inkling_tokenizer, config.architectures)
     if max(tokenizer.tokenizer.get_vocab().values()) >= config.vocab_size:
         parser.error("the tokenizer has token IDs outside the configured Inkling vocabulary")
     with torch.device("meta"):
         model = InklingModel(config)
     model.to_empty(device=device)
-    model.init_weights()
+    if args.inkling_teacher_path:
+        initialize_from_inkling_mini(model, args.inkling_teacher_path)
+    else:
+        model.init_weights()
     meta_data_loaded = {"model_config": asdict(config)}
 else:
     print0(f"Loading pretrained model from: {args.pretrained_model_path}")
