@@ -28,6 +28,7 @@ import torch._inductor.config as inductor_config
 import torch.distributed as dist
 import wandb
 
+from nanollm.exp.inkling import ALL_METHODS
 from nanollm.fp8 import Float8LinearConfig, convert_to_float8_training
 
 inductor_config.fx_graph_cache = True  # persist compiled FX graphs to disk
@@ -153,7 +154,7 @@ parser.add_argument(
 parser.add_argument(
     "--inkling", action="store_true", help="train an Inkling MoE model",
 )
-parser.add_argument("--inkling-experiment", choices=["E0", "E1", "E2", "E3", "E4", "E5"])
+parser.add_argument("--inkling-experiment", choices=tuple(ALL_METHODS))
 parser.add_argument("--inkling-experiment-dir", help="Prepared students and validation curves for the Inkling sweep")
 parser.add_argument("--inkling-config", help="JSON overrides for InklingConfig")
 parser.add_argument("--inkling-teacher-path", help="local original Inkling 2 Mini snapshot for prefix-sliced initialization")

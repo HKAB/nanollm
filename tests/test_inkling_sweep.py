@@ -121,3 +121,85 @@ def test_quick_sweep_budget(tmp_path, monkeypatch):
         assert env["NUM_ITERATIONS"] == "200"
         assert command[command.index("--eval-every") + 1] == "25"
         assert command[command.index("--eval-tokens") + 1] == "262144"
+
+
+def test_round2_layouts():
+    from nanollm.exp.inkling import ROUND2
+
+    for method in ROUND2:
+        cfg = student_config(method)
+        with torch.device("meta"):
+            counts = InklingModel(cfg).num_scaling_params()
+        assert cfg.execution_depth == 48 and cfg.context_length == 8192
+        assert 2.9e9 < counts["total"] < 3.13e9
+        assert 6e8 < counts["active"] < 1e9
+    assert student_config("E11") == replace(student_config("E2"), num_experts_per_tok=4)
+    assert student_config("E10") == student_config("E4")
+
+
+def test_base_validation_and_reference(tmp_path, monkeypatch):
+    from safetensors.torch import load_file
+    from nanollm.exp.inkling import prepare
+    from nanollm.exp.inkling.reference import compare
+
+    tokens = torch.arange(8193).reshape(1, -1) % 8
+    x, y = tokens[:, :-1], tokens[:, 1:]
+
+    class Decoder:
+        def get_device(self):
+            return "cpu"
+
+        def __call__(self, x, hidden_states_only=False):
+            return torch.nn.functional.one_hot((x + 1) % 8, 8).float()
+
+        def project_logits(self, states):
+            return states
+
+    def batches(batch, length, split, dataset, device):
+        assert (batch, length, split) == (1, 8192, "val")
+        yield x, y
+
+    monkeypatch.setattr(prepare, "pretrain_loader", batches)
+    prepare.evaluate_base(Decoder(), "dataset", tmp_path, "cpu", 0, 1, 8192)
+    probe = load_file(tmp_path / "probe.safetensors")
+    ref = torch.nn.functional.pad(probe["logits"], (0, 2))
+    metrics = compare(probe["logits"], ref, probe["y"])
+    assert metrics["tokens"] == 128 and metrics["top1_agreement"] == 1
+    assert metrics["kl_transformers_to_native_nats"] == pytest.approx(0)
+    assert compare(probe["logits"], -ref, probe["y"])["top1_agreement"] == 0
+    (tmp_path / "Base.done").touch()
+    (tmp_path / "settings.json").write_text(json.dumps(dict(round=2, steps=1, tokens_per_update=8192, quick=True)))
+    bpt, count, fingerprint = validation_loss(Decoder(), iter([(x, y)]), 1)
+    for step in range(2):
+        record_validation(tmp_path, "E11", step, 8192 * step, bpt + 2 - step, count, fingerprint, None, None)
+    (tmp_path / "E11.done").touch()
+    report(tmp_path)
+    ElementTree.parse(tmp_path / "validation.svg")
+    assert "Base (unpruned)" in (tmp_path / "validation.svg").read_text()
+    with (tmp_path / "ranking.csv").open() as stream:
+        row, = csv.DictReader(stream)
+    assert float(row["base_perplexity"]) == pytest.approx(metrics["native_ppl"])
+    assert float(row["final_ppl_ratio_to_base"]) == pytest.approx(2)
+
+
+def test_round2_teacher_first_then_resume(tmp_path, monkeypatch):
+    from nanollm.exp.inkling import ROUND2, run
+
+    (tmp_path / "model.safetensors").touch()
+    monkeypatch.setenv("NPROC_PER_NODE", "8")
+    monkeypatch.setenv("DATASET_ROOT", str(tmp_path))
+    monkeypatch.setenv("INKLING_TEACHER_PATH", str(tmp_path))
+    output = tmp_path / "round2"
+    args = ["run", "--quick", "--round", "2", "--output", str(output)]
+    launches = []
+    monkeypatch.setattr(run.subprocess, "run", lambda command, **kwargs: launches.append(command))
+    monkeypatch.setattr(run, "report", lambda directory: None)
+    monkeypatch.setattr("sys.argv", args + ["--teacher-only"])
+    run.main()
+    assert len(launches) == 1 and "--teacher-only" in launches[0]
+    assert (output / "Base.done").exists() and not (output / "prepare.done").exists()
+    assert launches[0][launches[0].index("--eval-tokens") + 1] == "262144"
+    monkeypatch.setattr("sys.argv", args)
+    run.main()
+    assert "--eval-tokens" not in launches[1] and "--round" in launches[1]
+    assert [cmd[cmd.index("--inkling-experiment") + 1] for cmd in launches[2:]] == list(ROUND2)

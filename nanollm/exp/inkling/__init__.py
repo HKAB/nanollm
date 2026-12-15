@@ -20,11 +20,28 @@ METHODS = {
 }
 
 
+# Residual width, GQA groups (three queries each), experts, top-k, expert width.
+ROUND2 = {
+    "E2":  (1024, 3, 128, 8, 256),
+    "E6":  (1280, 3, 128, 8, 192),
+    "E7":  (1536, 4, 128, 8, 160),
+    "E8":  (1536, 4, 64, 4, 320),
+    "E9":  (1280, 3, 64, 4, 384),
+    "E10": (1024, 3, 64, 4, 512),
+    "E11": (1024, 3, 128, 4, 256),
+}
+ALL_METHODS = {**METHODS, **dict.fromkeys(ROUND2, "Sensitivity")}
+
+
 def student_config(method, length=8192):
-    if method not in METHODS:
+    if method not in ALL_METHODS:
         raise ValueError(f"Unknown experiment {method}")
     params = dict(context_length=length)
-    if method in ("E4", "E5"):
+    if method in ROUND2:
+        width, groups, experts, k, intermediate = ROUND2[method]
+        params.update(emb_dim=width, n_heads=groups * 3, n_kv_groups=groups, num_experts=experts,
+                      num_experts_per_tok=k, moe_intermediate_size=intermediate)
+    elif method in ("E4", "E5"):
         params.update(num_experts=64, num_experts_per_tok=4, moe_intermediate_size=512)
     return inkling_mini_student_config(params)
 
@@ -38,6 +55,8 @@ def initialize_student(model, method, directory, snapshot):
         elif method == "E5":
             model.init_weights()
         else:
+            if method == "E11":
+                method = "E2"  # Same tensors, different routing at runtime.
             load_model(model, str(Path(directory) / f"{method}.safetensors"), strict=True)
     if dist.is_initialized():
         for tensor in model.state_dict().values():

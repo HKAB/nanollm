@@ -6,7 +6,7 @@ import os
 import subprocess
 from pathlib import Path
 
-from . import METHODS
+from . import ALL_METHODS, METHODS, ROUND2
 from .plot import report
 
 
@@ -18,9 +18,16 @@ def main():
     parser.add_argument("--steps", type=int, help="Override the preset update count")
     parser.add_argument("--calibration-steps", type=int, default=64)
     parser.add_argument("--calibration-length", type=int, default=128)
-    parser.add_argument("--methods", choices=METHODS, nargs="+", default=list(METHODS))
+    parser.add_argument("--round", type=int, choices=(1, 2), default=1)
+    parser.add_argument("--teacher-only", action="store_true", help="Score Base and stop before calibration")
+    parser.add_argument("--methods", choices=ALL_METHODS, nargs="+")
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args()
+    methods = ROUND2 if args.round == 2 else METHODS
+    if args.methods is None:
+        args.methods = list(methods)
+    if not set(args.methods) <= methods.keys():
+        parser.error("Select methods from the specified round")
     if args.steps is None:
         args.steps = 200 if args.quick else 191
     if min(args.steps, args.calibration_steps, args.calibration_length) < 1 or args.calibration_length > 8192:
@@ -48,6 +55,8 @@ def main():
     settings = dict(snapshot=env["INKLING_TEACHER_PATH"], dataset=env["DATASET_ROOT"], world=world,
                     steps=args.steps, calibration_steps=args.calibration_steps,
                     calibration_length=args.calibration_length, tokens_per_update=batch_tokens)
+    if args.round == 2:
+        settings.update(round=2, eval_tokens=eval_tokens)
     if args.quick:
         settings.update(quick=True, eval_every=eval_every, eval_tokens=eval_tokens)
     env["NPROC_PER_NODE"] = str(world)
@@ -68,11 +77,19 @@ def main():
             subprocess.run(command, cwd=root, env=env, check=True)
             marker.touch()
 
-    if any(method in ("E1", "E2", "E3", "E4") for method in args.methods):
-        run(["torchrun", "--standalone", f"--nproc-per-node={world}", "-m", "nanollm.exp.inkling.prepare",
-             settings["snapshot"], settings["dataset"], str(output),
-             "--steps", str(args.calibration_steps), "--length", str(args.calibration_length)],
-            output / "prepare.done")
+    prepare = ["torchrun", "--standalone", f"--nproc-per-node={world}", "-m", "nanollm.exp.inkling.prepare",
+               settings["snapshot"], settings["dataset"], str(output)]
+    baseline = output / "Base.done"
+    evaluate = (args.round == 2 or args.teacher_only) and not baseline.exists()
+    evaluation = ["--eval-tokens", str(eval_tokens)] if evaluate else []
+    if args.teacher_only:
+        run(prepare + evaluation + ["--teacher-only"], baseline)
+        return
+    if args.round == 2 or any(method in ("E1", "E2", "E3", "E4") for method in args.methods):
+        run(prepare + evaluation + ["--round", str(args.round), "--steps", str(args.calibration_steps),
+                                    "--length", str(args.calibration_length)], output / "prepare.done")
+        if evaluate and not args.dry_run:
+            baseline.touch()
     for method in args.methods:
         env["MODEL_TAG"] = f"inkling-{output.name}-{method}"
         run(["bash", "bash/pretrain/inkling2/pretrain.sh", "--inkling-experiment-dir", str(output),

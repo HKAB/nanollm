@@ -1,4 +1,4 @@
-"""One distributed calibration pass for E1–E4. No optimizer or validation data."""
+"""Evaluate the frozen Base decoder, then calibrate on training spans only."""
 
 import argparse
 import json
@@ -14,7 +14,7 @@ from nanollm.common import compute_cleanup, compute_init, print0
 from nanollm.dataloader import pretrain_loader
 from nanollm.inkling_init import initialize_from_inkling_mini, inkling_mini_student_config
 from nanollm.models.inkling import InklingModel
-from . import student_config
+from . import ROUND2, record_validation, student_config, validation_loss
 from .pruning import instrument, loop_score, make_plan, scores, transfer
 
 
@@ -85,11 +85,16 @@ def calibrate(model, batches, steps):
 
 
 @torch.no_grad()
-def export_students(model, sensitivity, loop, output):
-    magnitude = []
-    for block in model.transformer.h:
-        magnitude.extend((scores(block.mlp.down_proj), scores(block.attn.o_proj.weight)))
-    for method, importance in (("E1", magnitude), ("E2", sensitivity), ("E3", loop), ("E4", loop)):
+def export_students(model, sensitivity, loop, output, round_id=1):
+    if round_id == 2:
+        # E11 loads the identical E2 checkpoint.
+        plans = {method: sensitivity for method in ROUND2 if method != "E11"}
+    else:
+        magnitude = []
+        for block in model.transformer.h:
+            magnitude.extend((scores(block.mlp.down_proj), scores(block.attn.o_proj.weight)))
+        plans = dict(E1=magnitude, E2=sensitivity, E3=loop, E4=loop)
+    for method, importance in plans.items():
         cfg = student_config(method)
         plan = make_plan(model.config, cfg, zip(importance[::2], importance[1::2]))
         torch.save(plan, output / f"{method}.indices.pt")
@@ -104,6 +109,24 @@ def export_students(model, sensitivity, loop, output):
         print0(f"Prepared {method}", flush=True)
 
 
+@torch.no_grad()
+def evaluate_base(model, dataset, output, device, rank, world, tokens):
+    if tokens <= 0 or tokens % (8192 * world):
+        raise ValueError("Base evaluation requires whole distributed 8K batches")
+    batches = pretrain_loader(1, 8192, "val", dataset, device=device)
+    bpt, count, fingerprint = validation_loss(model, batches, tokens // (8192 * world))
+    if rank == 0:
+        record_validation(output, "Base", 0, 0, bpt, count, fingerprint, None, None)
+        print0(f"Unpruned Base | {count:,} validation tokens | BPT {bpt:.5f} | PPL {2 ** bpt:.5g}", flush=True)
+        # Run the same short prefix separately so the optional HF comparison
+        # does not need 8K logits or two full models in GPU memory.
+        x, y = next(pretrain_loader(1, 8192, "val", dataset, device=device))
+        x, y = x[:, :128].clone(), y[:, :128].clone()
+        if not torch.equal(x[:, 1:], y[:, :-1]):
+            raise ValueError("Validation labels are not shifted by one token")
+        save_file(dict(x=x.cpu(), y=y.cpu(), logits=model(x).float().cpu()), output / "probe.safetensors")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("snapshot", type=Path)
@@ -111,17 +134,27 @@ def main():
     parser.add_argument("output", type=Path)
     parser.add_argument("--steps", type=int, default=64)
     parser.add_argument("--length", type=int, default=128)
+    parser.add_argument("--round", type=int, choices=(1, 2), default=1)
+    parser.add_argument("--eval-tokens", type=int)
+    parser.add_argument("--teacher-only", action="store_true")
     args = parser.parse_args()
+    if args.teacher_only and not args.eval_tokens:
+        parser.error("--teacher-only requires --eval-tokens")
     if args.steps < 1 or not 1 <= args.length <= 8192:
         parser.error("Use positive calibration steps and a length in [1, 8192]")
     _, rank, _, world, device = compute_init("cuda")
     args.output.mkdir(parents=True, exist_ok=True)
-    print0(f"Calibrating on {args.steps * args.length * world:,} training tokens", flush=True)
     model = load_teacher(args.snapshot, device, rank)
+    if args.eval_tokens is not None:
+        evaluate_base(model, args.dataset, args.output, device, rank, world, args.eval_tokens)
+    if args.teacher_only:
+        compute_cleanup()
+        return
+    print0(f"Calibrating on {args.steps * args.length * world:,} training tokens", flush=True)
     batches = calibration_batches(args.dataset, device, args.length, rank)
     sensitivity, loop = calibrate(model, batches, args.steps)
     if rank == 0:
-        export_students(model, sensitivity, loop, args.output)
+        export_students(model, sensitivity, loop, args.output, args.round)
     compute_cleanup()
 
 
