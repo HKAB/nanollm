@@ -79,8 +79,9 @@ def test_calibration_and_hybrid_transfer():
     assert torch.isfinite(loss) and block.mlp.down_proj.grad is not None
 
 
-def test_rankings_include_pretraining_baseline(tmp_path):
-    (tmp_path / "settings.json").write_text(json.dumps(dict(steps=2, tokens_per_update=524288)))
+@pytest.mark.parametrize("quick", [False, True])
+def test_rankings_include_pretraining_baseline(tmp_path, quick):
+    (tmp_path / "settings.json").write_text(json.dumps(dict(steps=2, tokens_per_update=524288, quick=quick)))
     for i, method in enumerate(METHODS):
         for step in range(3):
             record_validation(tmp_path, method, step, step * 524288, 10 - step * i / 2, 1048576, "same", 27000, 53.24)
@@ -90,6 +91,33 @@ def test_rankings_include_pretraining_baseline(tmp_path):
     with (tmp_path / "ranking.csv").open() as stream:
         ranking = list(csv.DictReader(stream))
     assert len(ranking) == 6 and ranking[0]["method"] == "E5"
+    assert float(ranking[0]["initial_perplexity"]) == 1024
     assert float(ranking[0]["final_perplexity"]) == 32
+    if quick:
+        assert "perplexity (log scale)" in (tmp_path / "validation.svg").read_text()
     with pytest.raises(ValueError, match="Validation tokens changed"):
         record_validation(tmp_path, "E5", 0, 0, 8, 1048576, "different", None, 0)
+
+
+def test_quick_sweep_budget(tmp_path, monkeypatch):
+    from nanollm.exp.inkling import run
+
+    (tmp_path / "model.safetensors").touch()
+    monkeypatch.setenv("NPROC_PER_NODE", "8")
+    monkeypatch.setenv("DATASET_ROOT", str(tmp_path))
+    monkeypatch.setenv("INKLING_TEACHER_PATH", str(tmp_path))
+    monkeypatch.setattr("sys.argv", ["run", "--quick", "--output", str(tmp_path / "quick")])
+    launches = []
+
+    def capture(command, *, cwd, env, check):
+        launches.append((command, env.copy()))
+
+    monkeypatch.setattr(run.subprocess, "run", capture)
+    monkeypatch.setattr(run, "report", lambda directory: None)
+    run.main()
+    assert len(launches) == 7
+    for command, env in launches[1:]:
+        assert env["GRAD_ACCUM_STEPS"] == "1" and env["MAX_SEQ_LEN"] == "8192"
+        assert env["NUM_ITERATIONS"] == "200"
+        assert command[command.index("--eval-every") + 1] == "25"
+        assert command[command.index("--eval-tokens") + 1] == "262144"

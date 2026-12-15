@@ -7,6 +7,14 @@ export NPROC_PER_NODE=8
 python -m nanollm.exp.inkling.run --output .cache/inkling-base-100m
 ```
 
+For a shorter six-way screen on eight H100s, run this in a separate output directory.
+
+```bash
+python -m nanollm.exp.inkling.run --quick --output .cache/inkling-base-quick
+```
+
+Quick mode keeps 8K context, uses one accumulation pass on eight GPUs and trains 200 updates of 65,536 tokens per method (13,107,200 tokens). It evaluates 262,144 fixed held-out tokens before training and every 25 steps through step 200. The ranking shows starting and ending perplexity, and the SVG uses a logarithmic perplexity axis. The smaller global batch changes optimizer dynamics. Compare methods within the same preset. The 1–2 hour target is an estimate, with no forced cutoff.
+
 Use a unique output basename because it also determines the training checkpoint tags. The runner uses the existing Inkling launcher, including W&B offline by default, full checkpointing, grouped BF16 MoE, SDPA and Muon. It launches calibration once and then six separate torchrun jobs. Allow about 47 GB for four FP32 initializations plus room for six final training checkpoints including optimizer shards under the usual nanollm cache. The teacher is resident on each GPU only during calibration. Calibration peak memory depends on the snapshot. Reduce `--calibration-length` to 64 and double `--calibration-steps` if needed, using a fresh output directory.
 
 - `--dry-run` prints the commands. `--methods E0 E5` runs only the controls and skips calibration.

@@ -45,7 +45,7 @@ printf 'Inkling launch: %s ranks, %s tokens/update, %s updates\n' \
 exec torchrun \
     --standalone \
     --nproc-per-node="$NPROC_PER_NODE" \
-    -m scripts.base_train \
+    -m scripts.base_train -- \
     --run "$MODEL_TAG" \
     --model-tag "$MODEL_TAG" \
     --wandb-project nanollm \

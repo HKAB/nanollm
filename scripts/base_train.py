@@ -782,6 +782,7 @@ while True:
                 "total_training_flops": flops_so_far,
                 "total_training_time": total_training_time,
                 "val/loss": val_loss,
+                **({"val/perplexity": 2 ** val_loss} if args.inkling_experiment else {}),
                 "system/gpu_memory_allocated_gib": get_current_memory() / (1024**3),
                 "system/gpu_memory_peak_gib": get_max_memory() / (1024**3),
             })

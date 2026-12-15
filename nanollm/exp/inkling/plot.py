@@ -11,6 +11,7 @@ from . import METHODS
 def report(directory):
     settings = json.loads((directory / "settings.json").read_text())
     budget = settings["steps"] * settings["tokens_per_update"]
+    quick = settings.get("quick", False)
     curves = {}
     table = []
     for method in METHODS:
@@ -23,20 +24,21 @@ def report(directory):
             raise ValueError(f"Incomplete validation curve for {method}")
         curves[method] = points
         table.append((method, METHODS[method], points[0][1], points[-1][1], 2 ** points[-1][1],
-                      records[-1]["tokens_per_second_after_warmup"], records[-1]["peak_gib"]))
+                      records[-1]["tokens_per_second_after_warmup"], records[-1]["peak_gib"], 2 ** points[0][1]))
     if not table:
         raise ValueError("No completed experiments")
     table.sort(key=lambda row: row[3])
     with (directory / "ranking.csv").open("w", newline="") as stream:
         writer = csv.writer(stream)
         writer.writerow(("method", "initialization", "initial_bpt", "final_bpt", "final_perplexity",
-                         "tokens_per_second_after_warmup", "peak_gib"))
+                         "tokens_per_second_after_warmup", "peak_gib", "initial_perplexity"))
         writer.writerows(table)
     colors = dict(zip(METHODS, ("#475569", "#b45309", "#2563eb", "#00836e", "#9333ea", "#ba2254")))
+    metric = 'validation perplexity (log scale)' if quick else 'held-out bits per token'
     svg = ['<svg xmlns="http://www.w3.org/2000/svg" width="1100" height="660" viewBox="0 0 1100 660">',
            '<rect width="100%" height="100%" fill="white"/>',
            '<g font-family="sans-serif" font-size="14" fill="#162337">',
-           '<text x="60" y="35" font-size="22">Inkling · held-out bits per token ↓</text>']
+           f'<text x="60" y="35" font-size="22">Inkling · {metric} ↓</text>']
     for top, start, title in ((85, 0, "All updates"), (370, budget // 2, "Second half")):
         svg.append(f'<text x="75" y="{top-15}" font-weight="bold">{title}</text>')
         values = [y for curve in curves.values() for x, y in curve if x >= start]
@@ -46,8 +48,10 @@ def report(directory):
             y = top + i * 50
             x = 75 + i * 165
             tick = (start + (budget - start) * i / 4) / 1e6
+            bpt = bottom + span * (1 - i / 4)
+            label = f"{2 ** bpt:.4g}" if quick else f"{bpt:.3f}"
             svg.extend([f'<path d="M75 {y}h660" stroke="#dee5ed"/>',
-                        f'<text x="67" y="{y+5}" text-anchor="end">{bottom+span*(1-i/4):.3f}</text>',
+                        f'<text x="67" y="{y+5}" text-anchor="end">{label}</text>',
                         f'<text x="{x}" y="{top+223}" text-anchor="middle">{tick:.1f}M</text>'])
         for method, curve in curves.items():
             points = [(75+660*(x-start)/(budget-start), top+200*(1-(y-bottom)/span))
@@ -56,14 +60,18 @@ def report(directory):
             svg.append(f'<polyline points="{coords}" stroke="{colors[method]}" stroke-width="2.5" fill="none"/>')
             for x, y in points:
                 svg.append(f'<circle cx="{x}" cy="{y}" r="3" fill="{colors[method]}"/>')
-    svg.append('<text x="790" y="85" font-weight="bold">Final validation · BPT</text>')
+    unit = "PPL" if quick else "BPT"
+    svg.append(f'<text x="790" y="85" font-weight="bold">Final validation · {unit}</text>')
     for i, row in enumerate(table):
-        method, name, _, final = row[:4]
+        method, name = row[:2]
+        final = row[4] if quick else row[3]
         svg.append(f'<text x="790" y="{118+i*32}" fill="{colors[method]}">{method}  {name}</text>')
-        svg.append(f'<text x="1065" y="{118+i*32}" text-anchor="end">{final:.4f}</text>')
+        svg.append(f'<text x="1065" y="{118+i*32}" text-anchor="end">{final:.5g}</text>')
     svg.extend(['<text x="405" y="635" text-anchor="middle">Training tokens</text>', '</g></svg>'])
     (directory / "validation.svg").write_text("\n".join(svg))
-    print(f"{len(table)}/6 completed. Lowest final BPT so far: {table[0][0]} ({table[0][3]:.5f})", flush=True)
+    print(f"{len(table)}/6 completed, ordered by final validation perplexity")
+    for row in table:
+        print(f"{row[0]} {row[1]:20s}  initial {row[7]:12.5g}  final {row[4]:12.5g}", flush=True)
 
 
 if __name__ == "__main__":
