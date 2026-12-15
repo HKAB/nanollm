@@ -86,6 +86,7 @@ print_banner()
 parser = argparse.ArgumentParser(description="Pretrain base model")
 # Logging
 parser.add_argument("--run", type=str, default="dummy", help="wandb run name ('dummy' disables wandb logging)")
+parser.add_argument("--wandb-only-metrics", action="store_true", help="send routine training and validation metrics to W&B, sample training every 10 updates, and disable CUDA phase timers")
 parser.add_argument("--wandb-project", type=str, default="nanollm", help="wandb project name")
 parser.add_argument("--wandb-entity", type=str, default=None, help="wandb entity/team name (leave blank for personal account)")
 parser.add_argument("--wandb-id", type=str, default=None, help="wandb run ID — pass the previous run ID with --resume-from-step to continue the same dashboard run")
@@ -123,6 +124,7 @@ parser.add_argument(
          "or every Nth MoE block for Ling/LingMa",
 )
 parser.add_argument("--moe-bias-update-rate", type=float, default=1e-3, help="loss-free MoE expert-bias update rate (Ling default: 1e-3; 0 disables)")
+parser.add_argument("--inkling-checkpoint-count", type=int, default=1, help="checkpoint the first N layer visits in each gradient checkpointing interval")
 parser.add_argument("--inkling-sdpa", action="store_true", help="use fused CUDA efficient attention with trainable Inkling bias and sinks")
 parser.add_argument("--moe-backend", type=str, default="auto", choices=["auto", "torch", "transformer_engine", "grouped_mm"], help="Routed-expert backend (Transformer Engine for Ling, grouped_mm for Inkling)")
 parser.add_argument("--linear-cross-entropy-backend", type=str, default="auto", choices=["auto", "torch", "liger"], help="Qwen and Ling training loss backend (auto uses Liger on CUDA when installed, otherwise PyTorch)")
@@ -151,6 +153,8 @@ parser.add_argument(
 parser.add_argument(
     "--inkling", action="store_true", help="train an Inkling MoE model",
 )
+parser.add_argument("--inkling-experiment", choices=["E0", "E1", "E2", "E3", "E4", "E5"])
+parser.add_argument("--inkling-experiment-dir", help="Prepared students and validation curves for the Inkling sweep")
 parser.add_argument("--inkling-config", help="JSON overrides for InklingConfig")
 parser.add_argument("--inkling-teacher-path", help="local original Inkling 2 Mini snapshot for prefix-sliced initialization")
 parser.add_argument("--inkling-tokenizer", help="Inkling tokenizer directory or HF repository")
@@ -161,6 +165,11 @@ parser.add_argument(
 parser.add_argument("--dataset-root", type=str, required=True, help="root of merged flat shards (output of pretokenize_and_merge.py)")
 add_checkpoint_retention_arg(parser)
 args = parser.parse_args()
+if args.inkling_experiment or args.inkling_experiment_dir:
+    if not (args.inkling and args.inkling_experiment and args.inkling_experiment_dir
+            and args.inkling_teacher_path and not args.inkling_config and args.resume_from_step < 0):
+        parser.error("Inkling sweeps require a fresh run with the Base teacher, experiment ID and directory")
+    from nanollm.exp.inkling import initialize_student, record_validation, student_config, validation_loss
 if args.inkling:
     if args.moe_backend == "transformer_engine":
         parser.error("Inkling uses --moe-backend grouped_mm for grouped CUDA expert dispatch")
@@ -180,6 +189,10 @@ if args.gradient_checkpointing_interval < 1:
     parser.error("--gradient-checkpointing-interval must be at least 1")
 if args.gradient_checkpointing_interval != 1 and not args.gradient_checkpointing:
     parser.error("--gradient-checkpointing-interval requires --gradient-checkpointing")
+if not 1 <= args.inkling_checkpoint_count <= args.gradient_checkpointing_interval:
+    parser.error("--inkling-checkpoint-count must be between 1 and the checkpointing interval")
+if args.inkling_checkpoint_count != 1 and not (args.inkling and args.gradient_checkpointing):
+    parser.error("--inkling-checkpoint-count requires Inkling with gradient checkpointing")
 user_config = vars(args).copy()  # for logging
 # -----------------------------------------------------------------------------
 # Compute init and wandb logging
@@ -273,6 +286,8 @@ elif args.inkling:
     overrides.setdefault("context_length", args.max_seq_len)
     config = (inkling_mini_student_config(overrides) if args.inkling_teacher_path
               else InklingConfig(**overrides))
+    if args.inkling_experiment:
+        config = student_config(args.inkling_experiment, args.max_seq_len)
     if args.max_seq_len > config.context_length:
         parser.error("--max-seq-len exceeds the configured Inkling context length")
     tokenizer = get_tokenizer(args.inkling_teacher_path or args.inkling_tokenizer, config.architectures)
@@ -281,7 +296,9 @@ elif args.inkling:
     with torch.device("meta"):
         model = InklingModel(config)
     model.to_empty(device=device)
-    if args.inkling_teacher_path:
+    if args.inkling_experiment:
+        initialize_student(model, args.inkling_experiment, args.inkling_experiment_dir, args.inkling_teacher_path)
+    elif args.inkling_teacher_path:
         initialize_from_inkling_mini(model, args.inkling_teacher_path)
     else:
         model.init_weights()
@@ -337,7 +354,10 @@ if args.gradient_checkpointing:
         raise ValueError(
             f"{type(model).__name__} does not support partial gradient checkpointing"
         )
-    if args.gradient_checkpointing_interval == 1:
+    if args.inkling:
+        model.gradient_checkpointing_count = args.inkling_checkpoint_count
+        print0(f"Checkpointing {args.inkling_checkpoint_count} of every {args.gradient_checkpointing_interval} Inkling layer visits")
+    elif args.gradient_checkpointing_interval == 1:
         print0("✓ Gradient checkpointing enabled for every block")
     else:
         print0(
@@ -659,6 +679,15 @@ def run_validation(steps):
         # weights without compiling a second large graph at step zero.
         eval_model = orig_model if isinstance(orig_model, InklingModel) else model
         with disable_fp8(eval_model):
+            if args.inkling_experiment:
+                bpt, count, fingerprint = validation_loss(eval_model, build_val_loader(), steps)
+                if master_process:
+                    timed_tokens = max(0, step - 11) * total_batch_size
+                    throughput = timed_tokens / total_training_time if total_training_time else None
+                    record_validation(args.inkling_experiment_dir, args.inkling_experiment, step,
+                                      step * total_batch_size, bpt, count, fingerprint,
+                                      throughput, get_max_memory() / 1024**3)
+                return bpt
             return evaluate_loss(eval_model, build_val_loader(), steps)
     finally:
         model.train()
@@ -744,7 +773,8 @@ while True:
     if args.eval_every > 0 and (last_step or step % args.eval_every == 0):
         with perf_phase("validation"), trace_range("validation"):
             val_loss = run_validation(eval_steps)
-            print0(f"Step {step:05d} | Validation loss: {val_loss:.6f}")
+            if not args.wandb_only_metrics:
+                print0(f"Step {step:05d} | Validation loss: {val_loss:.6f}")
             if val_loss < min_val_loss:
                 min_val_loss = val_loss
             wandb_run.log({
@@ -849,6 +879,7 @@ while True:
     t0 = time.perf_counter()
     timing_enabled = (
         device_type == "cuda"
+        and not args.wandb_only_metrics
         and args.timing_every > 0
         and step % args.timing_every == 0
     )
@@ -961,7 +992,8 @@ while True:
     epoch = f"ep{dataloader_state_dict['epoch']} pq{dataloader_state_dict['pq_idx']} rg{dataloader_state_dict['rg_idx']}"
     current_memory_gib = get_current_memory() / (1024**3)
     peak_memory_gib = get_max_memory() / (1024**3)
-    print0(f"step {step:05d}/{num_iterations:05d} ({pct_done:.2f}%) | loss: {debiased_smooth_loss:.6f} | lrm: {lrm:.2f} | dt: {dt * 1000:.2f}ms | tok/sec: {tok_per_sec:,} | bf16_mfu: {mfu:.2f}% | memory: {current_memory_gib:.2f}/{peak_memory_gib:.2f} GiB | epoch: {epoch} | total time: {total_training_time/60:.2f}m{eta_str}")
+    if not args.wandb_only_metrics:
+        print0(f"step {step:05d}/{num_iterations:05d} ({pct_done:.2f}%) | loss: {debiased_smooth_loss:.6f} | lrm: {lrm:.2f} | dt: {dt * 1000:.2f}ms | tok/sec: {tok_per_sec:,} | bf16_mfu: {mfu:.2f}% | memory: {current_memory_gib:.2f}/{peak_memory_gib:.2f} GiB | epoch: {epoch} | total time: {total_training_time/60:.2f}m{eta_str}")
     if timing_enabled:
         phase_ms = {
             category: sum(start.elapsed_time(end) for start, end in pairs)
@@ -991,7 +1023,8 @@ while True:
                     for name, milliseconds in component_ms.items()
                 )
             )
-    if step % 100 == 0:
+    wandb_interval = 10 if args.wandb_only_metrics else 100
+    if step % wandb_interval == 0 or (args.wandb_only_metrics and step + 1 == num_iterations):
         lr_log = {f"train/lr_{g['kind']}": g["lr"] for g in optimizer.param_groups}
         log_data = {
             "step": step,

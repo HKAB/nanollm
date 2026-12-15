@@ -367,6 +367,7 @@ class InklingModel(nn.Module):
         self.linear_cross_entropy_backend = "torch"
         self.use_gradient_checkpointing = False
         self.gradient_checkpointing_interval = 1
+        self.gradient_checkpointing_count = 1
 
     @torch.no_grad()
     def init_weights(self):
@@ -489,7 +490,7 @@ class InklingModel(nn.Module):
                 block = blocks[layer_idx]
                 queries = block.message_queries if previous is not None else None
                 args = (state, completed, positions, segments, queries, previous)
-                if self.use_gradient_checkpointing and self.training and visit % self.gradient_checkpointing_interval == 0:
+                if self.use_gradient_checkpointing and self.training and visit % self.gradient_checkpointing_interval < self.gradient_checkpointing_count:
                     state, completed = checkpoint(block, *args, use_reentrant=False)
                 else:
                     state, completed = block(*args)

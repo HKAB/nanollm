@@ -165,7 +165,12 @@ def initialize_from_inkling_mini(model, snapshot):
     path = Path(snapshot)
     teacher = json.loads((path / "config.json").read_text())["text_config"]
     _validate(model.config, teacher)
-    files = json.loads((path / "model.safetensors.index.json").read_text())["weight_map"]
+    index = path / "model.safetensors.index.json"
+    if not index.is_file():
+        with safe_open(path / "model.safetensors", framework="pt", device="cpu") as shard:
+            _transfer(model, lambda name: shard.get_slice("model.llm." + name), teacher)
+        return
+    files = json.loads(index.read_text())["weight_map"]
     with ExitStack() as stack:
         shards = {}
 

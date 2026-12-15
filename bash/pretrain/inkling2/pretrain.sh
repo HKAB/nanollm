@@ -5,7 +5,7 @@ set -euo pipefail
 DATASET_ROOT="$(cd -- "$DATASET_ROOT" && pwd -P)"
 
 NPROC_PER_NODE="${NPROC_PER_NODE:-8}"
-MAX_SEQ_LEN="${MAX_SEQ_LEN:-1024}"
+MAX_SEQ_LEN="${MAX_SEQ_LEN:-8192}"
 DEVICE_BATCH_SIZE="${DEVICE_BATCH_SIZE:-1}"
 GRAD_ACCUM_STEPS="${GRAD_ACCUM_STEPS:-8}"
 NUM_ITERATIONS="${NUM_ITERATIONS:-200}"
@@ -63,6 +63,7 @@ exec torchrun \
     --warmdown-ratio 0.1 \
     --warmup-steps 20 \
     --optimizer muon \
+    --gradient-checkpointing \
     --inkling-sdpa \
     --moe-backend grouped_mm \
     --linear-cross-entropy-backend torch \
@@ -73,5 +74,5 @@ exec torchrun \
     --core-metric-every -1 \
     --sample-every -1 \
     --save-every 100 \
-    --perf \
+    --wandb-only-metrics \
     "$@"
