@@ -30,15 +30,37 @@ ROUND2 = {
     "E10": (1024, 3, 64, 4, 512),
     "E11": (1024, 3, 128, 4, 256),
 }
-ALL_METHODS = {**METHODS, **dict.fromkeys(ROUND2, "Sensitivity")}
+# Matched-width controls plus a diagonal near the E7 total parameter budget.
+ROUND3 = {
+    "E7": ROUND2["E7"],
+    "E12": (1536, 4, 128, 8, 128),
+    "E13": (1792, 4, 128, 8, 128),
+    "E14": (1792, 4, 128, 8, 96),
+    "E15": (2048, 4, 128, 8, 96),
+    "E16": (1536, 3, 128, 8, 160),
+    "E17": (1536, 4, 128, 8, 96),
+}
+REPAIRS = {
+    "E7": "Sensitivity",
+    "E18": "Head",
+    "E19": "Inputs",
+    "E20": "Inputs + outputs",
+    "E21": "E20 + head",
+    "E22": "Inputs + refit experts",
+    "E23": "E22 + head",
+}
+ROUND4 = dict.fromkeys(REPAIRS, ROUND2["E7"])
+ROUNDS = {1: METHODS, 2: ROUND2, 3: ROUND3, 4: ROUND4}
+LAYOUTS = {**ROUND2, **ROUND3, **ROUND4}
+ALL_METHODS = {**METHODS, **dict.fromkeys(LAYOUTS, "Sensitivity"), **REPAIRS}
 
 
 def student_config(method, length=8192):
     if method not in ALL_METHODS:
         raise ValueError(f"Unknown experiment {method}")
     params = dict(context_length=length)
-    if method in ROUND2:
-        width, groups, experts, k, intermediate = ROUND2[method]
+    if method in LAYOUTS:
+        width, groups, experts, k, intermediate = LAYOUTS[method]
         params.update(emb_dim=width, n_heads=groups * 3, n_kv_groups=groups, num_experts=experts,
                       num_experts_per_tok=k, moe_intermediate_size=intermediate)
     elif method in ("E4", "E5"):
@@ -64,29 +86,44 @@ def initialize_student(model, method, directory, snapshot):
 
 
 @torch.no_grad()
-def validation_loss(model, batches, steps):
+def validation_loss(model, batches, steps, *, teacher=None):
     """Accumulate FP32 cross-entropy in chunks and fingerprint the actual held-out stream."""
-    totals = torch.zeros(2, dtype=torch.float64, device=model.get_device())
+    totals = torch.zeros(2 if teacher is None else 4, dtype=torch.float64, device=model.get_device())
     digest = hashlib.sha256()
     for _ in range(steps):
         x, y = next(batches)
         digest.update(x.cpu().numpy().tobytes())
         digest.update(y.cpu().numpy().tobytes())
         states = model(x, hidden_states_only=True).flatten(0, 1)
-        for chunk, labels in zip(states.split(512), y.flatten().split(512)):
+        size = 512 if teacher is None else 128
+        if teacher is not None:
+            reference = iter(teacher(x, hidden_states_only=True).flatten(0, 1).split(size))
+        for chunk, labels in zip(states.split(size), y.flatten().split(size)):
             logits = model.project_logits(chunk).float()
             totals[0] += torch.nn.functional.cross_entropy(logits, labels, ignore_index=-1, reduction="sum")
             totals[1] += (labels >= 0).sum()
+            if teacher is not None:
+                target = teacher.project_logits(next(reference)).float()
+                log_p = target.log_softmax(-1)
+                kl = (log_p.exp() * (log_p - logits.log_softmax(-1))).sum(-1)
+                valid = labels >= 0
+                totals[2] += (kl * valid).sum()
+                totals[3] += ((target.argmax(-1) == logits.argmax(-1)) & valid).sum()
+                del target, log_p, kl
+            del logits
     fingerprints = [digest.hexdigest()]
     if dist.is_initialized():
         dist.all_reduce(totals)
         fingerprints = [None] * dist.get_world_size()
         dist.all_gather_object(fingerprints, digest.hexdigest())
     fingerprint = hashlib.sha256("".join(fingerprints).encode()).hexdigest()
-    nll, count = totals.tolist()
+    nll, count, *extra = totals.tolist()
     if count == 0 or not math.isfinite(nll):
         raise ValueError("Empty validation set or non-finite validation loss")
-    return nll / count / math.log(2), int(count), fingerprint
+    result = nll / count / math.log(2), int(count), fingerprint
+    if teacher is None:
+        return result
+    return (*result, dict(teacher_kl_nats=extra[0] / count, top1_agreement=extra[1] / count))
 
 
 def record_validation(directory, method, step, tokens, bpt, eval_tokens, fingerprint, throughput, peak):

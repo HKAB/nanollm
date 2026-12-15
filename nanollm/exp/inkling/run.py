@@ -6,7 +6,7 @@ import os
 import subprocess
 from pathlib import Path
 
-from . import ALL_METHODS, METHODS, ROUND2
+from . import ALL_METHODS, ROUNDS
 from .plot import report
 
 
@@ -18,12 +18,15 @@ def main():
     parser.add_argument("--steps", type=int, help="Override the preset update count")
     parser.add_argument("--calibration-steps", type=int, default=64)
     parser.add_argument("--calibration-length", type=int, default=128)
-    parser.add_argument("--round", type=int, choices=(1, 2), default=1)
+    parser.add_argument("--round", type=int, choices=ROUNDS, default=1)
+    parser.add_argument("--screen-only", action="store_true", help="Round 3 or 4 initial PPL without CPT")
     parser.add_argument("--teacher-only", action="store_true", help="Score Base and stop before calibration")
     parser.add_argument("--methods", choices=ALL_METHODS, nargs="+")
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args()
-    methods = ROUND2 if args.round == 2 else METHODS
+    methods = ROUNDS[args.round]
+    if args.screen_only and (args.round < 3 or args.teacher_only or args.methods):
+        parser.error("--screen-only evaluates the complete round 3 or 4 grid. Use --methods for subsequent CPT.")
     if args.methods is None:
         args.methods = list(methods)
     if not set(args.methods) <= methods.keys():
@@ -55,8 +58,8 @@ def main():
     settings = dict(snapshot=env["INKLING_TEACHER_PATH"], dataset=env["DATASET_ROOT"], world=world,
                     steps=args.steps, calibration_steps=args.calibration_steps,
                     calibration_length=args.calibration_length, tokens_per_update=batch_tokens)
-    if args.round == 2:
-        settings.update(round=2, eval_tokens=eval_tokens)
+    if args.round >= 2:
+        settings.update(round=args.round, eval_tokens=eval_tokens)
     if args.quick:
         settings.update(quick=True, eval_every=eval_every, eval_tokens=eval_tokens)
     env["NPROC_PER_NODE"] = str(world)
@@ -66,7 +69,10 @@ def main():
     if not args.dry_run:
         output.mkdir(parents=True, exist_ok=True)
         manifest.write_text(json.dumps(settings, indent=2))
-    print(f"{args.steps * batch_tokens:,} tokens per method, {world} GPUs, 8192 context", flush=True)
+    if args.screen_only or args.teacher_only:
+        print(f"Evaluation only, {eval_tokens:,} validation tokens, {world} GPUs, 8192 context", flush=True)
+    else:
+        print(f"{args.steps * batch_tokens:,} tokens per method, {world} GPUs, 8192 context", flush=True)
 
     def run(command, marker):
         if marker.exists():
@@ -80,12 +86,32 @@ def main():
     prepare = ["torchrun", "--standalone", f"--nproc-per-node={world}", "-m", "nanollm.exp.inkling.prepare",
                settings["snapshot"], settings["dataset"], str(output)]
     baseline = output / "Base.done"
-    evaluate = (args.round == 2 or args.teacher_only) and not baseline.exists()
+    evaluate = (args.round >= 2 or args.teacher_only) and not baseline.exists()
     evaluation = ["--eval-tokens", str(eval_tokens)] if evaluate else []
     if args.teacher_only:
         run(prepare + evaluation + ["--teacher-only"], baseline)
         return
-    if args.round == 2 or any(method in ("E1", "E2", "E3", "E4") for method in args.methods):
+    if args.round >= 3:
+        screen = output / "screen.done"
+        run(prepare + evaluation + ["--round", str(args.round), "--steps", str(args.calibration_steps),
+                                    "--length", str(args.calibration_length), "--screen-tokens", str(eval_tokens)],
+            screen)
+        if not args.dry_run:
+            baseline.touch()
+        if args.screen_only:
+            return
+        missing = [m for m in args.methods if not (output / f"{m}.safetensors").exists()
+                   and not (output / f"{m}.done").exists()]
+        if missing and args.round == 4 and not args.dry_run:
+            parser.error(f"Missing reconstructed checkpoints {missing}. Re-screen in a fresh directory.")
+        if missing and args.round == 3:
+            # Export runs on rank zero only and needs no distributed validation loader.
+            command = ["torchrun", "--standalone", "--nproc-per-node=1", *prepare[3:],
+                       "--round", "3", "--export", *missing]
+            print(" ".join(command), flush=True)
+            if not args.dry_run:
+                subprocess.run(command, cwd=root, env=env, check=True)
+    elif args.round >= 2 or any(method in ("E1", "E2", "E3", "E4") for method in args.methods):
         run(prepare + evaluation + ["--round", str(args.round), "--steps", str(args.calibration_steps),
                                     "--length", str(args.calibration_length)], output / "prepare.done")
         if evaluate and not args.dry_run:

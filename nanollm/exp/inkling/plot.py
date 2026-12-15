@@ -5,7 +5,7 @@ import json
 import sys
 from pathlib import Path
 
-from . import ALL_METHODS, METHODS, ROUND2
+from . import ALL_METHODS, METHODS, ROUNDS
 
 
 def report(directory):
@@ -14,14 +14,14 @@ def report(directory):
     quick = settings.get("quick", False)
     curves = {}
     table = []
-    methods = ROUND2 if settings.get("round") == 2 else METHODS
+    methods = ROUNDS[settings.get("round", 1)]
     base = None
     if (directory / "Base.done").exists():
         with (directory / "Base.csv").open() as stream:
             baseline = next(csv.DictReader(stream))
         base = float(baseline["bits_per_token"])
-    elif settings.get("round") == 2:
-        raise ValueError("Round 2 requires a completed Base evaluation")
+    elif methods is not METHODS:
+        raise ValueError("This round requires a completed Base evaluation")
     for method in methods:
         if not (directory / f"{method}.done").exists():
             continue
@@ -44,14 +44,14 @@ def report(directory):
                   "tokens_per_second_after_warmup", "peak_gib", "initial_perplexity")
         if base is not None:
             header += ("base_perplexity", "initial_gap_bpt", "final_gap_bpt", "final_ppl_ratio_to_base")
-        if methods is ROUND2:
+        if methods is not METHODS:
             header += ("hidden_size", "kv_groups", "experts", "top_k", "expert_width")
         writer.writerow(header)
         for row in table:
             if base is not None:
                 row += (2 ** base, row[2] - base, row[3] - base, 2 ** (row[3] - base))
-            if methods is ROUND2:
-                row += ROUND2[row[0]]
+            if methods is not METHODS:
+                row += methods[row[0]]
             writer.writerow(row)
     colors = dict(zip(methods, ("#2563eb", "#b45309", "#00836e", "#9333ea", "#ba2254", "#475569", "#0891b2")))
     metric = 'validation perplexity (log scale)' if quick else 'held-out bits per token'
@@ -89,9 +89,9 @@ def report(directory):
     svg.append(f'<text x="790" y="85" font-weight="bold">Final validation · {unit}</text>')
     for i, row in enumerate(table):
         method, name = row[:2]
-        if methods is ROUND2:
-            width, _, experts, k, intermediate = ROUND2[method]
-            name = f"{width} · {experts}/{k} · {intermediate}"
+        if settings.get("round") in (2, 3):
+            width, groups, experts, k, intermediate = methods[method]
+            name = f"{width} · {groups * 3}Q · {experts}/{k} · {intermediate}"
         final = row[4] if quick else row[3]
         svg.append(f'<text x="790" y="{118+i*32}" fill="{colors[method]}">{method}  {name}</text>')
         svg.append(f'<text x="1065" y="{118+i*32}" text-anchor="end">{final:.5g}</text>')

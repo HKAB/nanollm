@@ -1,6 +1,7 @@
 """Evaluate the frozen Base decoder, then calibrate on training spans only."""
 
 import argparse
+import csv
 import json
 import random
 from pathlib import Path
@@ -14,7 +15,7 @@ from nanollm.common import compute_cleanup, compute_init, print0
 from nanollm.dataloader import pretrain_loader
 from nanollm.inkling_init import initialize_from_inkling_mini, inkling_mini_student_config
 from nanollm.models.inkling import InklingModel
-from . import ROUND2, record_validation, student_config, validation_loss
+from . import ALL_METHODS, ROUND2, ROUND3, ROUNDS, record_validation, student_config, validation_loss
 from .pruning import instrument, loop_score, make_plan, scores, transfer
 
 
@@ -26,20 +27,26 @@ def load_teacher(snapshot, device, rank):
         loop_gate_rank=source["loop_config"]["gate_rank"], sliding_window=source["sliding_window_size"],
         rel_extent=source["rel_extent"], context_length=8192,
     ))
-    with torch.device("meta"):
-        model = InklingModel(cfg)
-        for block in model.transformer.h:
-            # Keep large expert banks in compute precision without allocating FP32 copies.
-            block.mlp.gate_up_proj = torch.nn.Parameter(block.mlp.gate_up_proj.bfloat16())
-            block.mlp.down_proj = torch.nn.Parameter(block.mlp.down_proj.bfloat16())
-            block.attn.use_sdpa = True
-    model.to_empty(device=device)
+    model = evaluation_model(cfg, device)
     if rank == 0:
         initialize_from_inkling_mini(model, snapshot)
     if dist.is_initialized():
         for tensor in model.state_dict().values():
             dist.broadcast(tensor, src=0)
-    model.set_moe_backend("grouped_mm")
+    return model
+
+
+def evaluation_model(cfg, device):
+    with torch.device("meta"):
+        model = InklingModel(cfg)
+        for block in model.transformer.h:
+            # Keep large expert banks in compute precision without allocating FP32 copies.
+            if torch.device(device).type == "cuda":
+                block.mlp.gate_up_proj = torch.nn.Parameter(block.mlp.gate_up_proj.bfloat16())
+                block.mlp.down_proj = torch.nn.Parameter(block.mlp.down_proj.bfloat16())
+            block.attn.use_sdpa = True
+    model.to_empty(device=device)
+    model.set_moe_backend("grouped_mm" if torch.device(device).type == "cuda" else "torch")
     return model.eval().requires_grad_(False)
 
 
@@ -98,15 +105,21 @@ def export_students(model, sensitivity, loop, output, round_id=1):
         cfg = student_config(method)
         plan = make_plan(model.config, cfg, zip(importance[::2], importance[1::2]))
         torch.save(plan, output / f"{method}.indices.pt")
-        with torch.device("meta"):
-            student = InklingModel(cfg)
-        student.to_empty(device="cpu")
-        transfer(student, model, plan)
-        temp = output / f"{method}.tmp"
-        save_file(student.state_dict(), temp)
-        temp.replace(output / f"{method}.safetensors")
-        del student
-        print0(f"Prepared {method}", flush=True)
+        export_student(model, method, plan, output)
+
+
+@torch.no_grad()
+def export_student(model, method, plan, output):
+    cfg = student_config(method)
+    with torch.device("meta"):
+        student = InklingModel(cfg)
+    student.to_empty(device="cpu")
+    transfer(student, model, plan)
+    temp = output / f"{method}.tmp"
+    save_file(student.state_dict(), temp)
+    temp.replace(output / f"{method}.safetensors")
+    del student
+    print0(f"Prepared {method}", flush=True)
 
 
 @torch.no_grad()
@@ -127,6 +140,78 @@ def evaluate_base(model, dataset, output, device, rank, world, tokens):
         save_file(dict(x=x.cpu(), y=y.cpu(), logits=model(x).float().cpu()), output / "probe.safetensors")
 
 
+def candidates(model, sensitivity, dataset, device, round_id):
+    if round_id == 4:
+        from .reconstruct import variants
+        cfg = student_config("E7")
+        plan = make_plan(model.config, cfg, zip(sensitivity[::2], sensitivity[1::2]))
+        student = evaluation_model(cfg, device)
+        transfer(student, model, plan)
+        tokens, _ = next(pretrain_loader(1, 8192, "train", dataset, device=device))
+        for method in variants(student, model, plan, tokens):
+            yield method, student, plan
+        return
+    for method in ROUND3:
+        cfg = student_config(method)
+        if cfg.emb_dim > model.config.emb_dim or cfg.n_kv_groups > model.config.n_kv_groups:
+            raise ValueError(f"{method} exceeds Base dimensions. Check the teacher snapshot.")
+        plan = make_plan(model.config, cfg, zip(sensitivity[::2], sensitivity[1::2]))
+        student = evaluation_model(cfg, device)
+        transfer(student, model, plan)
+        yield method, student, plan
+        del student
+
+
+@torch.no_grad()
+def screen(model, sensitivity, dataset, output, device, rank, world, tokens, round_id=3):
+    if tokens <= 0 or tokens % (8192 * world):
+        raise ValueError("Screening requires whole distributed 8K batches")
+    with (output / "Base.csv").open() as stream:
+        base = next(csv.DictReader(stream))
+    rows = []
+    for method, student, plan in candidates(model, sensitivity, dataset, device, round_id):
+        cfg = student.config
+        counts = student.num_scaling_params()
+        batches = pretrain_loader(1, 8192, "val", dataset, device=device)
+        steps = tokens // (8192 * world)
+        comparison = {}
+        if round_id == 4:
+            bpt, count, fingerprint, comparison = validation_loss(student, batches, steps, teacher=model)
+        else:
+            bpt, count, fingerprint = validation_loss(student, batches, steps)
+        if int(base["eval_tokens"]) != count:
+            raise ValueError("Base and student validation budgets differ")
+        if rank == 0:
+            record_validation(output, method + ".initial", 0, 0, bpt, count, fingerprint, None, None)
+            if round_id == 4:
+                # Save the exact evaluated weights. Loading into FP32 CPT parameters
+                # promotes the frozen BF16 banks without recomputing any fits.
+                temp = output / f"{method}.tmp"
+                save_file({k: v.cpu() for k, v in student.state_dict().items()}, temp)
+                temp.replace(output / f"{method}.safetensors")
+                if method == "E7":
+                    torch.save(plan, output / "E7.indices.pt")
+            else:
+                torch.save(plan, output / f"{method}.indices.pt")
+            rows.append(dict(method=method, initialization=ALL_METHODS[method], **comparison,
+                             hidden=cfg.emb_dim, query_heads=cfg.n_heads,
+                             expert_width=cfg.moe_intermediate_size, **counts, initial_ppl=2 ** bpt,
+                             base_ppl=float(base["perplexity"]), gap_bpt=bpt - float(base["bits_per_token"])))
+            rows.sort(key=lambda row: row["gap_bpt"])
+            with (output / "screen.csv").open("w", newline="") as stream:
+                writer = csv.DictWriter(stream, fieldnames=rows[0].keys())
+                writer.writeheader()
+                writer.writerows(rows)
+            print0(f"{method} | initial PPL {2 ** bpt:.5g} | {counts['active']:,} active", flush=True)
+        del student
+        if round_id == 4 and dist.is_initialized():
+            dist.barrier()
+    if rank == 0:
+        print0("Ranked by initial perplexity")
+        for row in rows:
+            print0(f"{row['method']:4} PPL {row['initial_ppl']:10.4f} | Base gap {row['gap_bpt']:.4f} bits/token")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("snapshot", type=Path)
@@ -134,10 +219,16 @@ def main():
     parser.add_argument("output", type=Path)
     parser.add_argument("--steps", type=int, default=64)
     parser.add_argument("--length", type=int, default=128)
-    parser.add_argument("--round", type=int, choices=(1, 2), default=1)
+    parser.add_argument("--round", type=int, choices=ROUNDS, default=1)
     parser.add_argument("--eval-tokens", type=int)
+    parser.add_argument("--screen-tokens", type=int)
+    parser.add_argument("--export", nargs="+", choices=ROUND3)
     parser.add_argument("--teacher-only", action="store_true")
     args = parser.parse_args()
+    if (args.round >= 3) != bool(args.screen_tokens or args.export) or (args.screen_tokens and args.export):
+        parser.error("Screening rounds require --screen-tokens or --export")
+    if args.export and args.round != 3:
+        parser.error("Only round 3 exports from saved indices")
     if args.teacher_only and not args.eval_tokens:
         parser.error("--teacher-only requires --eval-tokens")
     if args.steps < 1 or not 1 <= args.length <= 8192:
@@ -145,6 +236,13 @@ def main():
     _, rank, _, world, device = compute_init("cuda")
     args.output.mkdir(parents=True, exist_ok=True)
     model = load_teacher(args.snapshot, device, rank)
+    if args.export:
+        if rank == 0:
+            for method in args.export:
+                plan = torch.load(args.output / f"{method}.indices.pt", weights_only=True, map_location=device)
+                export_student(model, method, plan, args.output)
+        compute_cleanup()
+        return
     if args.eval_tokens is not None:
         evaluate_base(model, args.dataset, args.output, device, rank, world, args.eval_tokens)
     if args.teacher_only:
@@ -153,7 +251,11 @@ def main():
     print0(f"Calibrating on {args.steps * args.length * world:,} training tokens", flush=True)
     batches = calibration_batches(args.dataset, device, args.length, rank)
     sensitivity, loop = calibrate(model, batches, args.steps)
-    if rank == 0:
+    if args.screen_tokens:
+        if dist.is_initialized():
+            dist.barrier()
+        screen(model, sensitivity, args.dataset, args.output, device, rank, world, args.screen_tokens, args.round)
+    elif rank == 0:
         export_students(model, sensitivity, loop, args.output, args.round)
     compute_cleanup()
 

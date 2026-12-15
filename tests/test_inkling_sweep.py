@@ -203,3 +203,140 @@ def test_round2_teacher_first_then_resume(tmp_path, monkeypatch):
     run.main()
     assert "--eval-tokens" not in launches[1] and "--round" in launches[1]
     assert [cmd[cmd.index("--inkling-experiment") + 1] for cmd in launches[2:]] == list(ROUND2)
+
+
+def test_round3_screen_and_export(tmp_path, monkeypatch):
+    from nanollm.exp.inkling import prepare, ROUND3
+    from nanollm.exp.inkling.pruning import scores
+    from safetensors.torch import load_model
+
+    for method in ROUND3:
+        cfg = student_config(method)
+        assert cfg.num_experts == 128 and cfg.num_experts_per_tok == 8
+        with torch.device("meta"):
+            assert InklingModel(cfg).num_scaling_params()["total"] < 3.13e9
+
+    cfg = InklingConfig(vocab_size=19, emb_dim=12, n_heads=4, n_kv_groups=2, head_dim=4,
+                        n_layers=6, block_size=2, core_start=2, core_end=4, num_experts=4,
+                        moe_intermediate_size=12, sliding_window=4, rel_extent=4)
+    teacher = InklingModel(cfg)
+    teacher.init_weights()
+    teacher.eval()
+    importance = []
+    for block in teacher.transformer.h:
+        importance.extend([scores(block.mlp.down_proj), scores(block.attn.o_proj.weight)])
+    target = replace(cfg, emb_dim=8, moe_intermediate_size=8)
+    monkeypatch.setattr(prepare, "ROUND3", ["E7"])
+    monkeypatch.setattr(prepare, "student_config", lambda method: target)
+    x = torch.randint(0, 19, (1, 13))
+    monkeypatch.setattr(prepare, "pretrain_loader", lambda *args, **kwargs: iter([(x[:, :-1], x[:, 1:])]))
+    prepare.evaluate_base(teacher, "data", tmp_path, "cpu", 0, 1, 8192)
+    prepare.screen(teacher, importance, "data", tmp_path, "cpu", 0, 1, 8192)
+    with (tmp_path / "screen.csv").open() as stream:
+        row, = csv.DictReader(stream)
+    assert row["method"] == "E7" and not (tmp_path / "E7.safetensors").exists()
+    plan = torch.load(tmp_path / "E7.indices.pt", weights_only=True)
+    prepare.export_student(teacher, "E7", plan, tmp_path)
+    model = prepare.evaluation_model(target, "cpu")
+    load_model(model, str(tmp_path / "E7.safetensors"))
+    bpt, _, _ = validation_loss(model, iter([(x[:, :-1], x[:, 1:])]), 1)
+    assert 2 ** bpt == pytest.approx(float(row["initial_ppl"]))
+
+
+def test_round3_launch(tmp_path, monkeypatch):
+    from nanollm.exp.inkling import run
+
+    (tmp_path / "model.safetensors").touch()
+    monkeypatch.setenv("NPROC_PER_NODE", "8")
+    monkeypatch.setenv("DATASET_ROOT", str(tmp_path))
+    monkeypatch.setenv("INKLING_TEACHER_PATH", str(tmp_path))
+    args = ["run", "--quick", "--round", "3", "--output", str(tmp_path / "screen")]
+    launches = []
+    monkeypatch.setattr(run.subprocess, "run", lambda command, **kwargs: launches.append(command))
+    monkeypatch.setattr(run, "report", lambda directory: None)
+    monkeypatch.setattr("sys.argv", args + ["--screen-only"])
+    run.main()
+    assert len(launches) == 1 and "--screen-tokens" in launches[0] and "--eval-tokens" in launches[0]
+    monkeypatch.setattr("sys.argv", args + ["--methods", "E13"])
+    run.main()
+    assert len(launches) == 3 and launches[1][-2:] == ["--export", "E13"]
+    assert launches[2][0] == "bash" and "E13" in launches[2]
+
+
+def test_reconstruction_recovers_correlated_and_unseen_channels():
+    from nanollm.exp.inkling.reconstruct import recover, ridge, selector
+
+    x = torch.randn(128, 3)
+    y = torch.cat([x, 3 * x[:, :1] - x[:, 1:2]], 1)
+    ids = torch.arange(3)
+    basis = recover(y, ids)
+    assert (x @ basis - y).norm() < 0.12 * (x @ selector(ids, 4) - y).norm()
+    prior = selector(ids.repeat(2, 1), 4)
+    fitted = ridge(torch.stack([x, x * 0]), torch.stack([y, y * 0]), prior)
+    torch.testing.assert_close(fitted[0], basis)
+    torch.testing.assert_close(fitted[1], prior[1])
+
+
+def test_reconstruction_round(tmp_path, monkeypatch):
+    from nanollm.exp.inkling import prepare, ROUND4, initialize_student
+    from nanollm.exp.inkling.pruning import scores
+
+    torch.manual_seed(42)
+    cfg = InklingConfig(vocab_size=29, emb_dim=12, n_heads=4, n_kv_groups=2, head_dim=4,
+                        n_layers=6, block_size=2, core_start=2, core_end=4, num_experts=4,
+                        moe_intermediate_size=12, sliding_window=4, rel_extent=4)
+    teacher = InklingModel(cfg)
+    for param in teacher.parameters():
+        torch.nn.init.normal_(param, std=0.15)
+    teacher.eval().requires_grad_(False)
+    importance = []
+    for block in teacher.transformer.h:
+        importance.extend([scores(block.mlp.down_proj), scores(block.attn.o_proj.weight)])
+    target = replace(cfg, emb_dim=8, n_heads=2, n_kv_groups=1, moe_intermediate_size=6)
+    monkeypatch.setattr(prepare, "student_config", lambda method: target)
+    data = {key: torch.randint(0, 29, (1, 33)) for key in ("train", "val")}
+
+    def loader(b, t, split, dataset, device):
+        x = data[split]
+        return iter([(x[:, :-1], x[:, 1:])])
+
+    monkeypatch.setattr(prepare, "pretrain_loader", loader)
+    prepare.evaluate_base(teacher, "data", tmp_path, "cpu", 0, 1, 8192)
+    prepare.screen(teacher, importance, "data", tmp_path, "cpu", 0, 1, 8192, round_id=4)
+    with (tmp_path / "screen.csv").open() as stream:
+        rows = list(csv.DictReader(stream))
+    assert {r["method"] for r in rows} == set(ROUND4)
+    assert len(set(r["initial_ppl"] for r in rows)) == len(rows)
+    for row in rows:
+        model = prepare.evaluation_model(target, "cpu")
+        initialize_student(model, row["method"], tmp_path, None)
+        bpt, _, _, metrics = validation_loss(model, loader(1, 32, "val", None, None), 1, teacher=teacher)
+        assert 2 ** bpt == pytest.approx(float(row["initial_ppl"]))
+        assert metrics["teacher_kl_nats"] == pytest.approx(float(row["teacher_kl_nats"]))
+        assert 0 <= metrics["top1_agreement"] <= 1
+    _, _, _, same = validation_loss(teacher, loader(1, 32, "val", None, None), 1, teacher=teacher)
+    assert same == dict(teacher_kl_nats=0.0, top1_agreement=1.0)
+
+
+def test_round4_reuses_screen_for_cpt(tmp_path, monkeypatch):
+    from nanollm.exp.inkling import run, ROUND4
+
+    (tmp_path / "model.safetensors").touch()
+    monkeypatch.setenv("NPROC_PER_NODE", "8")
+    monkeypatch.setenv("DATASET_ROOT", str(tmp_path))
+    monkeypatch.setenv("INKLING_TEACHER_PATH", str(tmp_path))
+    output = tmp_path / "r4"
+    args = ["run", "--quick", "--round", "4", "--output", str(output)]
+    launches = []
+    monkeypatch.setattr(run.subprocess, "run", lambda command, **kwargs: launches.append(command))
+    monkeypatch.setattr(run, "report", lambda directory: None)
+    monkeypatch.setattr("sys.argv", args + ["--screen-only"])
+    run.main()
+    assert len(launches) == 1 and launches[0][launches[0].index("--round") + 1] == "4"
+    assert "--screen-tokens" in launches[0]
+    for method in ROUND4:
+        assert student_config(method) == student_config("E7")
+        (output / f"{method}.safetensors").touch()
+    monkeypatch.setattr("sys.argv", args + ["--methods", "E23"])
+    run.main()
+    assert len(launches) == 2 and launches[1][0] == "bash" and "E23" in launches[1]
