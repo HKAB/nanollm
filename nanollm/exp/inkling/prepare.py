@@ -15,7 +15,7 @@ from nanollm.common import compute_cleanup, compute_init, print0
 from nanollm.dataloader import pretrain_loader
 from nanollm.inkling_init import initialize_from_inkling_mini, inkling_mini_student_config
 from nanollm.models.inkling import InklingModel
-from . import ALL_METHODS, ROUND2, ROUND3, ROUND5, ROUNDS, record_validation, student_config, validation_loss
+from . import ALL_METHODS, ROUND2, ROUND3, ROUND5, ROUND6, ROUNDS, record_validation, student_config, validation_loss
 from .pruning import instrument, loop_score, make_plan, scores, transfer
 
 
@@ -168,7 +168,8 @@ def candidates(model, sensitivity, dataset, device, round_id):
         for method in variants(student, model, plan, tokens):
             yield method, student, plan
         return
-    for method in ROUND3:
+    methods = ROUND6 if round_id == 6 else ROUND3
+    for method in methods:
         cfg = student_config(method)
         if cfg.emb_dim > model.config.emb_dim or cfg.n_kv_groups > model.config.n_kv_groups:
             raise ValueError(f"{method} exceeds Base dimensions. Check the teacher snapshot.")
@@ -208,8 +209,11 @@ def screen(model, sensitivity, dataset, output, device, rank, world, tokens, rou
                 temp.replace(output / f"{method}.safetensors")
                 if method == "E7":
                     torch.save(plan, output / "E7.indices.pt")
-            elif round_id == 3 or method == "E7":
+            elif round_id in (3, 6) or method == "E7":
                 torch.save(plan, output / f"{method}.indices.pt")
+            if round_id == 6:
+                comparison.update(experts=cfg.num_experts, top_k=cfg.num_experts_per_tok,
+                                  estimated_train_flops_per_token=student.estimate_flops(1, 8192) / 8192)
             label = ROUND5.get(method, "Full axes") if round_id == 5 else ALL_METHODS[method]
             rows.append(dict(method=method, initialization=label, **comparison,
                              hidden=cfg.emb_dim, query_heads=cfg.n_heads,
@@ -244,15 +248,15 @@ def main():
     parser.add_argument("--eval-tokens", type=int)
     parser.add_argument("--screen-tokens", type=int)
     parser.add_argument("--plan-from", type=Path)
-    parser.add_argument("--export", nargs="+", choices=ROUND3)
+    parser.add_argument("--export", nargs="+", choices=ROUND3.keys() | ROUND6.keys())
     parser.add_argument("--teacher-only", action="store_true")
     args = parser.parse_args()
     if (args.round >= 3) != bool(args.screen_tokens or args.export) or (args.screen_tokens and args.export):
         parser.error("Screening rounds require --screen-tokens or --export")
     if args.plan_from and args.round != 5:
         parser.error("Only round 5 can reuse the E7 plan")
-    if args.export and args.round != 3:
-        parser.error("Only round 3 exports from saved indices")
+    if args.export and (args.round not in (3, 6) or not set(args.export) <= ROUNDS[args.round].keys()):
+        parser.error("Select methods from the corresponding round 3 or 6 screen for export")
     if args.teacher_only and not args.eval_tokens:
         parser.error("--teacher-only requires --eval-tokens")
     if args.steps < 1 or not 1 <= args.length <= 8192:

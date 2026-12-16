@@ -52,8 +52,18 @@ REPAIRS = {
 ROUND4 = dict.fromkeys(REPAIRS, ROUND2["E7"])
 # Component combinations are evaluation-only, outside the CPT model registry.
 ROUND5 = {"A1": "H", "A2": "A", "A3": "M", "A4": "AM", "A5": "HM", "A6": "HA", "E7": "HAM"}
-ROUNDS = {1: METHODS, 2: ROUND2, 3: ROUND3, 4: ROUND4, 5: ROUND5}
-LAYOUTS = {**ROUND2, **ROUND3, **ROUND4}
+# Approximately 3B total parameters. Full residual width increases active compute.
+ROUND6 = {
+    "E7": ROUND2["E7"],
+    "E15": ROUND3["E15"],
+    "E24": (2304, 4, 128, 8, 80),
+    "E25": (2304, 4, 64, 4, 160),
+    "E26": (2304, 4, 64, 8, 160),
+    "E27": (2304, 8, 128, 8, 64),
+    "E28": (2304, 8, 64, 4, 128),
+}
+ROUNDS = {1: METHODS, 2: ROUND2, 3: ROUND3, 4: ROUND4, 5: ROUND5, 6: ROUND6}
+LAYOUTS = {**ROUND2, **ROUND3, **ROUND4, **ROUND6}
 ALL_METHODS = {**METHODS, **dict.fromkeys(LAYOUTS, "Sensitivity"), **REPAIRS}
 
 

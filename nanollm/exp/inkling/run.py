@@ -125,10 +125,10 @@ def main():
                    and not (output / f"{m}.done").exists()]
         if missing and args.round == 4 and not args.dry_run:
             parser.error(f"Missing reconstructed checkpoints {missing}. Re-screen in a fresh directory.")
-        if missing and args.round == 3:
+        if missing and args.round in (3, 6):
             # Export runs on rank zero only and needs no distributed validation loader.
             command = ["torchrun", "--standalone", "--nproc-per-node=1", *prepare[3:],
-                       "--round", "3", "--export", *missing]
+                       "--round", str(args.round), "--export", *missing]
             print(" ".join(command), flush=True)
             if not args.dry_run:
                 subprocess.run(command, cwd=root, env=env, check=True)

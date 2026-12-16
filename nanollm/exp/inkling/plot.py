@@ -89,7 +89,7 @@ def report(directory):
     svg.append(f'<text x="790" y="85" font-weight="bold">Final validation · {unit}</text>')
     for i, row in enumerate(table):
         method, name = row[:2]
-        if settings.get("round") in (2, 3):
+        if settings.get("round") in (2, 3, 6):
             width, groups, experts, k, intermediate = methods[method]
             name = f"{width} · {groups * 3}Q · {experts}/{k} · {intermediate}"
         final = row[4] if quick else row[3]

@@ -165,3 +165,26 @@ Each cut uses the original E7 sensitivity selection without reconstruction. H re
 `effects.csv` reports extra bits/token from applying each cut alone, applying it last, and averaging its marginal effect over the six possible orders (Shapley value). The average penalties sum to the E7 gap relative to Control, or Base if no extra control is needed. A positive added-last penalty measures how much loss is recovered by restoring that component alone. Compare this with the change in active and total parameter counts. This measures immediate pruning damage only. Validate any proposed new architecture after matched CPT.
 
 The diagnostic streams one layer of expert weights into shared GPU storage on every visit. Logical parameter counts describe equivalent fully allocated models. No diagnostic checkpoints are trained or exported. Streaming adds overhead, so these runtimes cannot be used for throughput comparisons.
+
+## Round 6 — keep the Base residual width near 3B total parameters
+
+This round uses the original sensitivity score without weight reconstruction. It recalibrates once because Round 5's E7 indices cannot rank all candidate expert subsets. Screen first, then export and train selected candidates in the same directory.
+
+```bash
+out=.cache/inkling-round6
+python -m nanollm.exp.inkling.run --round 6 --quick --screen-only --output "$out"
+cat "$out/screen.csv"
+python -m nanollm.exp.inkling.run --round 6 --quick --methods E7 E15 E24 E25 --output "$out"
+```
+
+| Method | Hidden | Q/KV | Experts/top-k | Expert width | Total B | Active B | Loop-adjusted B |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| E7 | 1536 | 12/4 | 128/8 | 160 | 3.120 | 0.996 | 1.378 |
+| E15 | 2048 | 12/4 | 128/8 | 96 | 2.951 | 1.253 | 1.686 |
+| E24 | 2304 | 12/4 | 128/8 | 80 | 2.980 | 1.388 | 1.854 |
+| E25 | 2304 | 12/4 | 64/4 | 160 | 2.977 | 1.384 | 1.847 |
+| E26 | 2304 | 12/4 | 64/8 | 160 | 2.977 | 1.490 | 2.059 |
+| E27 | 2304 | 24/8 | 128/8 | 64 | 2.964 | 1.690 | 2.457 |
+| E28 | 2304 | 24/8 | 64/4 | 128 | 2.960 | 1.686 | 2.450 |
+
+Only E7 stays within 1B active. E24 and E25 compare many narrow experts with fewer wider ones at similar estimated compute. E26 keeps A4's dimensions and routing count while halving the expert count. E25 vs E26 isolates top-k including the native routing scale. E27 and E28 preserve full attention at higher cost. Estimated training FLOPs/token in screen.csv use the model estimator at 8K and exclude checkpoint recomputation. Compare recovered PPL and measured throughput from ranking.csv before selecting a model for 60B tokens. Allow about 12 GB per selected FP32 initialization plus space for training checkpoints.

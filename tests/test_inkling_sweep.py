@@ -205,7 +205,8 @@ def test_round2_teacher_first_then_resume(tmp_path, monkeypatch):
     assert [cmd[cmd.index("--inkling-experiment") + 1] for cmd in launches[2:]] == list(ROUND2)
 
 
-def test_round3_screen_and_export(tmp_path, monkeypatch):
+@pytest.mark.parametrize("round_id", [3, 6])
+def test_screen_and_export(tmp_path, monkeypatch, round_id):
     from nanollm.exp.inkling import prepare, ROUND3
     from nanollm.exp.inkling.pruning import scores
     from safetensors.torch import load_model
@@ -226,19 +227,25 @@ def test_round3_screen_and_export(tmp_path, monkeypatch):
     for block in teacher.transformer.h:
         importance.extend([scores(block.mlp.down_proj), scores(block.attn.o_proj.weight)])
     target = replace(cfg, emb_dim=8, moe_intermediate_size=8)
-    monkeypatch.setattr(prepare, "ROUND3", ["E7"])
+    method = "E7" if round_id == 3 else "E25"
+    if round_id == 6:
+        target = replace(cfg, num_experts=2, num_experts_per_tok=1, moe_intermediate_size=8)
+    monkeypatch.setattr(prepare, f"ROUND{round_id}", [method])
     monkeypatch.setattr(prepare, "student_config", lambda method: target)
     x = torch.randint(0, 19, (1, 13))
     monkeypatch.setattr(prepare, "pretrain_loader", lambda *args, **kwargs: iter([(x[:, :-1], x[:, 1:])]))
     prepare.evaluate_base(teacher, "data", tmp_path, "cpu", 0, 1, 8192)
-    prepare.screen(teacher, importance, "data", tmp_path, "cpu", 0, 1, 8192)
+    prepare.screen(teacher, importance, "data", tmp_path, "cpu", 0, 1, 8192, round_id=round_id)
     with (tmp_path / "screen.csv").open() as stream:
         row, = csv.DictReader(stream)
-    assert row["method"] == "E7" and not (tmp_path / "E7.safetensors").exists()
-    plan = torch.load(tmp_path / "E7.indices.pt", weights_only=True)
-    prepare.export_student(teacher, "E7", plan, tmp_path)
+    if round_id == 6:
+        assert int(row["top_k"]) == 1 and float(row["estimated_train_flops_per_token"]) > 0
+        assert "teacher_kl_nats" in row
+    assert row["method"] == method and not (tmp_path / f"{method}.safetensors").exists()
+    plan = torch.load(tmp_path / f"{method}.indices.pt", weights_only=True)
+    prepare.export_student(teacher, method, plan, tmp_path)
     model = prepare.evaluation_model(target, "cpu")
-    load_model(model, str(tmp_path / "E7.safetensors"))
+    load_model(model, str(tmp_path / f"{method}.safetensors"))
     bpt, _, _ = validation_loss(model, iter([(x[:, :-1], x[:, 1:])]), 1)
     assert 2 ** bpt == pytest.approx(float(row["initial_ppl"]))
 
@@ -406,3 +413,36 @@ def test_round5_reuses_previous_plan(tmp_path, monkeypatch):
     monkeypatch.setattr("sys.argv", args)
     with pytest.raises(SystemExit):
         run.main()
+
+
+def test_round6_budget_and_routing():
+    from nanollm.exp.inkling import ROUND6
+
+    with torch.device("meta"):
+        for method in ROUND6:
+            cfg = student_config(method)
+            counts = InklingModel(cfg).num_scaling_params()
+            assert 2.95e9 < counts["total"] < 3.12e9
+            if method not in ("E7", "E15"):
+                assert cfg.emb_dim == 2304 and 1.38e9 < counts["active"] < 1.70e9
+    assert replace(student_config("E25"), num_experts_per_tok=8) == student_config("E26")
+
+
+def test_round6_launch(tmp_path, monkeypatch):
+    from nanollm.exp.inkling import run
+
+    (tmp_path / "model.safetensors").touch()
+    monkeypatch.setenv("NPROC_PER_NODE", "8")
+    monkeypatch.setenv("DATASET_ROOT", str(tmp_path))
+    monkeypatch.setenv("INKLING_TEACHER_PATH", str(tmp_path))
+    args = ["run", "--round", "6", "--quick", "--output", str(tmp_path / "wide")]
+    launches = []
+    monkeypatch.setattr(run.subprocess, "run", lambda command, **kwargs: launches.append(command))
+    monkeypatch.setattr(run, "report", lambda directory: None)
+    monkeypatch.setattr("sys.argv", args + ["--screen-only"])
+    run.main()
+    assert len(launches) == 1 and "--screen-tokens" in launches[0]
+    monkeypatch.setattr("sys.argv", args + ["--methods", "E24", "E26"])
+    run.main()
+    assert launches[1][-5:] == ["--round", "6", "--export", "E24", "E26"]
+    assert len(launches) == 4 and "E24" in launches[2] and "E26" in launches[3]
