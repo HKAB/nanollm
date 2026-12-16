@@ -138,7 +138,7 @@ def test_mini_teacher_preset_counts():
         model = InklingModel(inkling_mini_student_config({}))
     assert model.config.execution_depth == 48
     assert model.num_scaling_params() == {
-        "total": 2949894528, "active": 684970368, "loop_adjusted_active": 960219904,
+        "total": 2976761856, "active": 1384237056, "loop_adjusted_active": 1846602240,
     }
 
 
@@ -147,7 +147,7 @@ def test_mini_teacher_slice_initializes_all_weights(tmp_path):
 
     from safetensors.torch import save_file
 
-    from nanollm.inkling_init import initialize_from_inkling_mini
+    from nanollm.inkling_init import load_inkling_snapshot
 
     cfg = tiny_config()
     model = InklingModel(cfg)
@@ -229,7 +229,7 @@ def test_mini_teacher_slice_initializes_all_weights(tmp_path):
     with torch.no_grad():
         for tensor in model.state_dict().values():
             tensor.fill_(float("nan"))
-    initialize_from_inkling_mini(model, tmp_path)
+    load_inkling_snapshot(model, tmp_path)
     assert all(t.isfinite().all() for t in model.state_dict().values())
     layer = model.transformer.h[0].mlp
     assert (layer.gate_up_proj[:, :cfg.moe_intermediate_size] == 1).all()
@@ -265,3 +265,58 @@ def test_sdpa_attention_and_gradients(local, packed, device):
     for grad, ref in zip(torch.autograd.grad(actual, inputs, upstream),
                          torch.autograd.grad(expected, inputs, upstream)):
         torch.testing.assert_close(grad, ref, **tolerance)
+
+
+def test_e25_initialization_matches_sweep(tmp_path, monkeypatch):
+    import json
+    from dataclasses import replace
+
+    from safetensors.torch import save_file
+    from nanollm import inkling_init, inkling_pruning
+    from nanollm.exp.inkling import student_config
+    from nanollm.exp.inkling.prepare import candidates
+
+    assert inkling_init.inkling_mini_student_config({"context_length": 8192}) == student_config("E25")
+    torch.manual_seed(25)
+    cfg = replace(tiny_config(), n_heads=4, n_kv_groups=2)
+    reduced = replace(cfg, n_heads=2, n_kv_groups=1, num_experts=2, num_experts_per_tok=1,
+                      moe_intermediate_size=6)
+    teacher = inkling_init.evaluation_model(cfg, "cpu")
+    for param in teacher.parameters():
+        torch.nn.init.normal_(param, std=0.2)
+    source = dict(hidden_size=cfg.emb_dim, num_hidden_layers=cfg.n_layers,
+                  n_layers_per_attn_res_block=cfg.block_size, head_dim=cfg.head_dim,
+                  unpadded_vocab_size=cfg.vocab_size, sconv_kernel_size=cfg.conv_kernel_size,
+                  d_rel=cfg.d_rel, n_routed_experts=cfg.num_experts, num_attention_heads=cfg.n_heads,
+                  num_key_value_heads=cfg.n_kv_groups, intermediate_size=cfg.moe_intermediate_size,
+                  sliding_window_size=cfg.sliding_window, rel_extent=cfg.rel_extent,
+                  loop_config=dict(core_start=cfg.core_start, core_end=cfg.core_end,
+                                   num_passes=cfg.num_passes, gate_rank=cfg.loop_gate_rank))
+    (tmp_path / "config.json").write_text(json.dumps({"text_config": source}))
+    tokens = torch.randint(0, cfg.vocab_size, (1, 12))
+    scores, _ = inkling_pruning.calibrate(teacher, iter([(tokens, tokens)]), 1)
+    monkeypatch.setattr("nanollm.exp.inkling.prepare.ROUND6", ["E25"])
+    monkeypatch.setattr("nanollm.exp.inkling.prepare.student_config", lambda method: reduced)
+    _, expected, _ = next(candidates(teacher, scores, tmp_path, "cpu", 6))
+    monkeypatch.setattr(inkling_init, "load_teacher", lambda *args: teacher)
+    monkeypatch.setattr(inkling_pruning, "calibration_batches",
+                        lambda dataset, device, length, rank: iter([(tokens, tokens)]))
+    calibrate = inkling_pruning.calibrate
+
+    def short_calibration(model, batches, steps):
+        assert steps == 64
+        return calibrate(model, batches, 1)
+
+    monkeypatch.setattr(inkling_pruning, "calibrate", short_calibration)
+    weights = tmp_path / "E25.safetensors"
+    save_file(expected.state_dict(), weights)
+    for path in (None, weights):
+        with torch.device("meta"):
+            student = InklingModel(reduced)
+        inkling_init.initialize_from_inkling_mini(student, tmp_path, dataset_root=tmp_path,
+                                                 device="cpu", weights=path)
+        torch.testing.assert_close(student.state_dict(), expected.state_dict())
+        assert all(p.requires_grad for p in student.parameters())
+        student(tokens, tokens).backward()
+        assert student.transformer.h[0].mlp.down_proj.grad is not None
+        monkeypatch.setattr(inkling_init, "load_teacher", lambda *args: pytest.fail("unexpected recalibration"))

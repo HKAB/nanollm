@@ -23,9 +23,13 @@ total_batch_size=$((microbatch_tokens * GRAD_ACCUM_STEPS))
 eval_tokens=$((microbatch_tokens * 16))
 
 if [[ "$RESUME_FROM_STEP" == -1 ]]; then
-    : "${INKLING_TEACHER_PATH:?Set INKLING_TEACHER_PATH to the local Inkling 2 Mini snapshot}"
+    : "${INKLING_TEACHER_PATH:?Set INKLING_TEACHER_PATH to the local Inkling-2-Mini-Base snapshot}"
     INKLING_TEACHER_PATH="$(cd -- "$INKLING_TEACHER_PATH" && pwd -P)"
     init_args=(--inkling-teacher-path "$INKLING_TEACHER_PATH")
+    if [[ -n "${INKLING_INIT_WEIGHTS:-}" ]]; then
+        INKLING_INIT_WEIGHTS="$(realpath -e -- "$INKLING_INIT_WEIGHTS")"
+        init_args+=(--inkling-init-weights "$INKLING_INIT_WEIGHTS")
+    fi
 elif [[ "$RESUME_FROM_STEP" =~ ^(0|[1-9][0-9]*)$ ]]; then
     init_args=(--resume-from-step "$RESUME_FROM_STEP")
 else

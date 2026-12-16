@@ -1,10 +1,15 @@
 """Rank channels on the native text decoder, then transfer consistent submatrices."""
 
+import random
 from functools import partial
 
 import torch
+import torch.distributed as dist
 from torch import nn
 from torch.nn.utils import parametrize
+
+from nanollm.common import print0
+from nanollm.dataloader import pretrain_loader
 
 
 def scores(weight):
@@ -64,6 +69,47 @@ def normalize(x):
 def loop_score(values):
     # Normalize each pass over the layer so later passes can protect specialists.
     return torch.stack([normalize(v) for v in values[1:]]).amax(0)
+
+
+def calibration_batches(dataset, device, length, rank):
+    # Select one reproducible span from each consecutive 8K training sequence.
+    rng = random.Random(42 + rank)
+    for x, y in pretrain_loader(1, 8192, "train", dataset, device=device):
+        start = rng.randrange(8192 - length + 1)
+        yield x[:, start:start + length], y[:, start:start + length]
+
+
+def calibrate(model, batches, steps):
+    observers = instrument(model)
+    for step in range(steps):
+        x, _ = next(batches)
+        logits = model(x).float()
+        # Detached, renormalized top-8 Base targets against full student softmax.
+        # The frozen reference and unpruned student share a forward pass.
+        values, ids = logits.detach().topk(8, dim=-1)
+        log_probs = logits.log_softmax(-1).gather(-1, ids)
+        loss = -(values.softmax(-1) * log_probs).sum(-1).mean()
+        if not torch.isfinite(loss):
+            raise ValueError("Non-finite calibration loss")
+        loss.backward()
+        del logits, log_probs, loss
+        if step == 0 or (step + 1) % 8 == 0:
+            print0(f"Calibration batch {step + 1}/{steps}", flush=True)
+
+    sensitivity, loop = [], []
+    for module, name, observer in observers:
+        if observer.calls != steps * observer.visits:
+            raise RuntimeError(f"Unexpected number of visits for {name}: {observer.calls}")
+        for value in (observer.channels, observer.hidden):
+            if dist.is_initialized():
+                dist.all_reduce(value)
+            if not torch.isfinite(value).all() or (value.flatten(1).sum(1) == 0).any():
+                raise ValueError(f"Invalid calibration scores for {name}")
+        sensitivity.append((observer.channels[0], observer.hidden[0]))
+        loop.append((loop_score(observer.channels), loop_score(observer.hidden)))
+        observer.handle.remove()
+        parametrize.remove_parametrizations(module, name, leave_parametrized=False)
+    return sensitivity, loop
 
 
 def keep(values, count):

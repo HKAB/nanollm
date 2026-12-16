@@ -1,20 +1,23 @@
-"""Prefix-slice the original Inkling 2 Mini text checkpoint into an Inkling MoE."""
+"""Initialize an Inkling MoE by sensitivity pruning Inkling-2-Mini-Base."""
 
 import json
 from contextlib import ExitStack
 from pathlib import Path
 
 import torch
+import torch.distributed as dist
 from safetensors import safe_open
 
-from nanollm.models.inkling import InklingConfig
+from nanollm.common import print0
+from nanollm.models.inkling import InklingConfig, InklingModel
 
 
 def inkling_mini_student_config(overrides):
+    """E25 keeps the Base residual width and three passes through the 12-layer core."""
     return InklingConfig(**{
         "n_layers": 24, "block_size": 6, "core_start": 6, "core_end": 18,
-        "n_heads": 9, "n_kv_groups": 3, "num_experts": 128,
-        "num_experts_per_tok": 8, "moe_intermediate_size": 256,
+        "emb_dim": 2304, "n_heads": 12, "n_kv_groups": 4,
+        "num_experts": 64, "num_experts_per_tok": 4, "moe_intermediate_size": 160,
         **overrides,
     })
 
@@ -28,12 +31,12 @@ def _validate(cfg, teacher):
         "num_passes": loop["num_passes"], "head_dim": teacher["head_dim"],
         "vocab_size": teacher["unpadded_vocab_size"],
         "conv_kernel_size": teacher["sconv_kernel_size"], "d_rel": teacher["d_rel"],
-        "num_experts": teacher["n_routed_experts"],
     }
     for name, value in exact.items():
         if getattr(cfg, name) != value:
             raise ValueError(f"Inkling teacher initialization requires {name}={value}")
     max_values = {
+        "num_experts": teacher["n_routed_experts"],
         "emb_dim": teacher["hidden_size"], "n_heads": teacher["num_attention_heads"],
         "n_kv_groups": teacher["num_key_value_heads"],
         "moe_intermediate_size": teacher["intermediate_size"], "loop_gate_rank": loop["gate_rank"],
@@ -161,10 +164,13 @@ def _transfer(model, read, teacher):
             mlp.down_proj[experts].copy_(_decode_experts(read, key + "w2_weight", experts, width, expert_width))
 
 
-def initialize_from_inkling_mini(model, snapshot):
+def load_inkling_snapshot(model, snapshot):
+    """Decode the full teacher or the legacy E0 prefix control."""
     path = Path(snapshot)
     teacher = json.loads((path / "config.json").read_text())["text_config"]
     _validate(model.config, teacher)
+    if model.config.num_experts != teacher["n_routed_experts"]:
+        raise ValueError("Raw Inkling snapshot loading requires the full expert bank")
     index = path / "model.safetensors.index.json"
     if not index.is_file():
         with safe_open(path / "model.safetensors", framework="pt", device="cpu") as shard:
@@ -184,3 +190,85 @@ def initialize_from_inkling_mini(model, snapshot):
             return shards[filename].get_slice(name)
 
         _transfer(model, read, teacher)
+
+
+def load_teacher(snapshot, device, rank):
+    source = json.loads((Path(snapshot) / "config.json").read_text())["text_config"]
+    loop = source["loop_config"]
+    cfg = InklingConfig(
+        vocab_size=source["unpadded_vocab_size"], n_layers=source["num_hidden_layers"],
+        block_size=source["n_layers_per_attn_res_block"], head_dim=source["head_dim"],
+        conv_kernel_size=source["sconv_kernel_size"], d_rel=source["d_rel"],
+        core_start=loop["core_start"], core_end=loop["core_end"], num_passes=loop["num_passes"],
+        num_experts=source["n_routed_experts"], num_experts_per_tok=source.get("num_experts_per_tok", 8),
+        emb_dim=source["hidden_size"], n_heads=source["num_attention_heads"],
+        n_kv_groups=source["num_key_value_heads"], moe_intermediate_size=source["intermediate_size"],
+        loop_gate_rank=loop["gate_rank"], sliding_window=source["sliding_window_size"],
+        rel_extent=source["rel_extent"], context_length=8192,
+    )
+    model = evaluation_model(cfg, device)
+    if rank == 0:
+        load_inkling_snapshot(model, snapshot)
+    broadcast_weights(model)
+    return model
+
+
+def evaluation_model(cfg, device, *, stream_experts=False):
+    with torch.device("meta"):
+        model = InklingModel(cfg)
+        for block in model.transformer.h:
+            # Keep large expert banks in compute precision without allocating FP32 copies.
+            if torch.device(device).type == "cuda":
+                block.mlp.gate_up_proj = torch.nn.Parameter(block.mlp.gate_up_proj.bfloat16())
+                block.mlp.down_proj = torch.nn.Parameter(block.mlp.down_proj.bfloat16())
+            block.attn.use_sdpa = True
+        if stream_experts:
+            for block in model.transformer.h[1:]:
+                block.mlp.gate_up_proj = block.mlp.down_proj = None
+    model.to_empty(device=device)
+    if stream_experts:
+        # Distinct parameters for logical counts, one backing store for evaluation.
+        bank = model.transformer.h[0].mlp
+        for block in model.transformer.h[1:]:
+            block.mlp.gate_up_proj = torch.nn.Parameter(bank.gate_up_proj.detach(), requires_grad=False)
+            block.mlp.down_proj = torch.nn.Parameter(bank.down_proj.detach(), requires_grad=False)
+    model.set_moe_backend("auto")
+    return model.eval().requires_grad_(False)
+
+
+def broadcast_weights(model):
+    if dist.is_initialized():
+        for tensor in model.state_dict().values():
+            dist.broadcast(tensor, src=0)
+
+
+def initialize_from_inkling_mini(model, snapshot, *, dataset_root, device, weights=None):
+    """Materialize a meta student from an exported initialization or shared-gradient scores."""
+    rank = dist.get_rank() if dist.is_initialized() else 0
+    if weights is not None:
+        from safetensors.torch import load_model
+
+        print0(f"Loading Inkling student initialization from {weights}")
+        model.to_empty(device=device)
+        if rank == 0:
+            load_model(model, str(weights), strict=True)
+    else:
+        from nanollm.inkling_pruning import calibrate, calibration_batches, make_plan, transfer
+
+        source = json.loads((Path(snapshot) / "config.json").read_text())["text_config"]
+        _validate(model.config, source)
+        print0("Calibrating Inkling-2-Mini-Base sensitivity on 64 training spans per rank")
+        teacher = load_teacher(snapshot, device, rank)
+        batches = calibration_batches(dataset_root, device, length=128, rank=rank)
+        sensitivity, _ = calibrate(teacher, batches, steps=64)
+        if rank == 0:
+            plan = make_plan(teacher.config, model.config, zip(sensitivity[::2], sensitivity[1::2]))
+            # Stage the FP32 student on CPU so calibration has the full GPU memory budget.
+            model.to_empty(device="cpu")
+            transfer(model, teacher, plan)
+        del teacher, batches, sensitivity
+        if rank == 0:
+            model.to(device)
+        else:
+            model.to_empty(device=device)
+    broadcast_weights(model)

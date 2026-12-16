@@ -8,7 +8,7 @@ from pathlib import Path
 import torch
 import torch.distributed as dist
 
-from nanollm.inkling_init import initialize_from_inkling_mini, inkling_mini_student_config
+from nanollm.inkling_init import broadcast_weights, inkling_mini_student_config, load_inkling_snapshot
 
 METHODS = {
     "E0": "Prefix",
@@ -70,13 +70,11 @@ ALL_METHODS = {**METHODS, **dict.fromkeys(LAYOUTS, "Sensitivity"), **REPAIRS}
 def student_config(method, length=8192):
     if method not in ALL_METHODS:
         raise ValueError(f"Unknown experiment {method}")
-    params = dict(context_length=length)
-    if method in LAYOUTS:
-        width, groups, experts, k, intermediate = LAYOUTS[method]
-        params.update(emb_dim=width, n_heads=groups * 3, n_kv_groups=groups, num_experts=experts,
-                      num_experts_per_tok=k, moe_intermediate_size=intermediate)
-    elif method in ("E4", "E5"):
-        params.update(num_experts=64, num_experts_per_tok=4, moe_intermediate_size=512)
+    # E0–E3 and E4–E5 keep the original narrow control and hybrid shapes.
+    legacy = ROUND2["E10"] if method in ("E4", "E5") else ROUND2["E2"]
+    width, groups, experts, k, intermediate = LAYOUTS.get(method, legacy)
+    params = dict(context_length=length, emb_dim=width, n_heads=groups * 3, n_kv_groups=groups,
+                  num_experts=experts, num_experts_per_tok=k, moe_intermediate_size=intermediate)
     return inkling_mini_student_config(params)
 
 
@@ -85,16 +83,14 @@ def initialize_student(model, method, directory, snapshot):
 
     if not dist.is_initialized() or dist.get_rank() == 0:
         if method == "E0":
-            initialize_from_inkling_mini(model, snapshot)
+            load_inkling_snapshot(model, snapshot)
         elif method == "E5":
             model.init_weights()
         else:
             if method == "E11":
                 method = "E2"  # Same tensors, different routing at runtime.
             load_model(model, str(Path(directory) / f"{method}.safetensors"), strict=True)
-    if dist.is_initialized():
-        for tensor in model.state_dict().values():
-            dist.broadcast(tensor, src=0)
+    broadcast_weights(model)
 
 
 @torch.no_grad()

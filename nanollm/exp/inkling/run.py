@@ -41,6 +41,7 @@ def main():
     output = args.output.resolve()
     root = Path(__file__).resolve().parents[3]
     env = os.environ.copy()
+    env.pop("INKLING_INIT_WEIGHTS", None)  # Each sweep method owns its initialization.
     for key in ("DATASET_ROOT", "INKLING_TEACHER_PATH"):
         if not env.get(key):
             parser.error(f"Set {key}")

@@ -157,7 +157,8 @@ parser.add_argument(
 parser.add_argument("--inkling-experiment", choices=tuple(ALL_METHODS))
 parser.add_argument("--inkling-experiment-dir", help="Prepared students and validation curves for the Inkling sweep")
 parser.add_argument("--inkling-config", help="JSON overrides for InklingConfig")
-parser.add_argument("--inkling-teacher-path", help="local original Inkling 2 Mini snapshot for prefix-sliced initialization")
+parser.add_argument("--inkling-teacher-path", help="local Inkling-2-Mini-Base snapshot for sensitivity initialization")
+parser.add_argument("--inkling-init-weights", help="prepared student safetensors to load instead of recalibrating Base")
 parser.add_argument("--inkling-tokenizer", help="Inkling tokenizer directory or HF repository")
 parser.add_argument(
     "--gemma-tokenizer-path", "--gemma-model-path",
@@ -166,6 +167,8 @@ parser.add_argument(
 parser.add_argument("--dataset-root", type=str, required=True, help="root of merged flat shards (output of pretokenize_and_merge.py)")
 add_checkpoint_retention_arg(parser)
 args = parser.parse_args()
+if args.inkling_init_weights and (not args.inkling_teacher_path or args.inkling_experiment):
+    parser.error("--inkling-init-weights requires --inkling-teacher-path outside experiment sweeps")
 if args.inkling_experiment or args.inkling_experiment_dir:
     if not (args.inkling and args.inkling_experiment and args.inkling_experiment_dir
             and args.inkling_teacher_path and not args.inkling_config and args.resume_from_step < 0):
@@ -285,10 +288,12 @@ elif args.inkling:
         with open(args.inkling_config, encoding="utf-8") as handle:
             overrides = json.load(handle)
     overrides.setdefault("context_length", args.max_seq_len)
-    config = (inkling_mini_student_config(overrides) if args.inkling_teacher_path
-              else InklingConfig(**overrides))
     if args.inkling_experiment:
         config = student_config(args.inkling_experiment, args.max_seq_len)
+    elif args.inkling_teacher_path:
+        config = inkling_mini_student_config(overrides)
+    else:
+        config = InklingConfig(**overrides)
     if args.max_seq_len > config.context_length:
         parser.error("--max-seq-len exceeds the configured Inkling context length")
     tokenizer = get_tokenizer(args.inkling_teacher_path or args.inkling_tokenizer, config.architectures)
@@ -296,12 +301,16 @@ elif args.inkling:
         parser.error("the tokenizer has token IDs outside the configured Inkling vocabulary")
     with torch.device("meta"):
         model = InklingModel(config)
-    model.to_empty(device=device)
     if args.inkling_experiment:
+        model.to_empty(device=device)
         initialize_student(model, args.inkling_experiment, args.inkling_experiment_dir, args.inkling_teacher_path)
     elif args.inkling_teacher_path:
-        initialize_from_inkling_mini(model, args.inkling_teacher_path)
+        initialize_from_inkling_mini(
+            model, args.inkling_teacher_path, dataset_root=args.dataset_root,
+            device=device, weights=args.inkling_init_weights,
+        )
     else:
+        model.to_empty(device=device)
         model.init_weights()
     meta_data_loaded = {"model_config": asdict(config)}
 else:

@@ -9,7 +9,7 @@ import pytest
 from nanollm.exp.inkling import METHODS, record_validation, student_config, validation_loss
 from nanollm.exp.inkling.plot import report
 from nanollm.exp.inkling.prepare import calibrate
-from nanollm.exp.inkling.pruning import VisitScores, make_plan, transfer
+from nanollm.inkling_pruning import VisitScores, make_plan, transfer
 from nanollm.models.inkling import InklingConfig, InklingModel
 
 
@@ -208,7 +208,7 @@ def test_round2_teacher_first_then_resume(tmp_path, monkeypatch):
 @pytest.mark.parametrize("round_id", [3, 6])
 def test_screen_and_export(tmp_path, monkeypatch, round_id):
     from nanollm.exp.inkling import prepare, ROUND3
-    from nanollm.exp.inkling.pruning import scores
+    from nanollm.inkling_pruning import scores
     from safetensors.torch import load_model
 
     for method in ROUND3:
@@ -286,7 +286,7 @@ def test_reconstruction_recovers_correlated_and_unseen_channels():
 
 def test_reconstruction_round(tmp_path, monkeypatch):
     from nanollm.exp.inkling import prepare, ROUND4, initialize_student
-    from nanollm.exp.inkling.pruning import scores
+    from nanollm.inkling_pruning import scores
 
     torch.manual_seed(42)
     cfg = InklingConfig(vocab_size=29, emb_dim=12, n_heads=4, n_kv_groups=2, head_dim=4,
@@ -352,7 +352,7 @@ def test_round4_reuses_screen_for_cpt(tmp_path, monkeypatch):
 def test_round5_stream_matches_materialized_ablation(tmp_path, monkeypatch):
     from nanollm.exp.inkling import prepare, ROUND5
     from nanollm.exp.inkling.isolation import combinations
-    from nanollm.exp.inkling.pruning import scores
+    from nanollm.inkling_pruning import scores
 
     torch.manual_seed(17)
     cfg = InklingConfig(vocab_size=29, emb_dim=12, n_heads=4, n_kv_groups=2, head_dim=4,
