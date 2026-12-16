@@ -1,5 +1,7 @@
 """Rank channels on the native text decoder, then transfer consistent submatrices."""
 
+from functools import partial
+
 import torch
 from torch import nn
 from torch.nn.utils import parametrize
@@ -85,7 +87,7 @@ def make_plan(cfg, student, layer_scores):
 
 
 @torch.no_grad()
-def transfer(student, teacher, plan):
+def transfer(student, teacher, plan, *, stream_experts=False):
     """One residual basis across all layers, with layer-local GQA groups and experts."""
     cfg = teacher.config
     hidden = plan["hidden"]
@@ -138,11 +140,21 @@ def transfer(student, teacher, plan):
         experts = selected["experts"]
         project(dst.mlp.gate, src.mlp.gate, experts, hidden)
         dst.mlp.expert_bias.copy_(src.mlp.expert_bias[experts])
-        for start in range(0, len(experts), 8):
-            batch = slice(start, start + 8)
-            ids = experts[batch, None]
-            neurons = selected["neurons"][batch]
-            paired = torch.cat((neurons, neurons + cfg.moe_intermediate_size), dim=1)
-            dst.mlp.gate_up_proj[batch].copy_(src.mlp.gate_up_proj[ids, paired].index_select(2, hidden))
-            down = src.mlp.down_proj.transpose(1, 2)[ids, neurons]
-            dst.mlp.down_proj[batch].copy_(down.index_select(2, hidden).transpose(1, 2))
+        if stream_experts:
+            # Diagnostic layers share scratch storage. Refill it on every loop visit.
+            dst.mlp.register_forward_pre_hook(partial(_copy_experts, src.mlp, selected, hidden))
+        else:
+            _copy_experts(src.mlp, selected, hidden, dst.mlp)
+
+
+@torch.no_grad()
+def _copy_experts(src, selected, hidden, dst, inputs=None):
+    experts = selected["experts"]
+    for start in range(0, len(experts), 8):
+        batch = slice(start, start + 8)
+        ids = experts[batch, None]
+        neurons = selected["neurons"][batch]
+        paired = torch.cat((neurons, neurons + src.cfg.moe_intermediate_size), dim=1)
+        dst.gate_up_proj[batch].copy_(src.gate_up_proj[ids, paired].index_select(2, hidden))
+        down = src.down_proj.transpose(1, 2)[ids, neurons]
+        dst.down_proj[batch].copy_(down.index_select(2, hidden).transpose(1, 2))

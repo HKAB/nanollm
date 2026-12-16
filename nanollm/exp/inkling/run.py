@@ -19,14 +19,17 @@ def main():
     parser.add_argument("--calibration-steps", type=int, default=64)
     parser.add_argument("--calibration-length", type=int, default=128)
     parser.add_argument("--round", type=int, choices=ROUNDS, default=1)
-    parser.add_argument("--screen-only", action="store_true", help="Round 3 or 4 initial PPL without CPT")
+    parser.add_argument("--screen-only", action="store_true", help="Evaluate initial PPL without CPT")
     parser.add_argument("--teacher-only", action="store_true", help="Score Base and stop before calibration")
     parser.add_argument("--methods", choices=ALL_METHODS, nargs="+")
+    parser.add_argument("--plan-from", type=Path, help="Round 4 directory with the E7 pruning plan for round 5")
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args()
     methods = ROUNDS[args.round]
+    if args.round == 5 and not (args.screen_only or args.teacher_only):
+        parser.error("Round 5 is diagnostic only. Use --round 5 --screen-only")
     if args.screen_only and (args.round < 3 or args.teacher_only or args.methods):
-        parser.error("--screen-only evaluates the complete round 3 or 4 grid. Use --methods for subsequent CPT.")
+        parser.error("--screen-only evaluates the complete grid. Use --methods for subsequent CPT.")
     if args.methods is None:
         args.methods = list(methods)
     if not set(args.methods) <= methods.keys():
@@ -62,12 +65,30 @@ def main():
         settings.update(round=args.round, eval_tokens=eval_tokens)
     if args.quick:
         settings.update(quick=True, eval_every=eval_every, eval_tokens=eval_tokens)
+    reuse = []
+    if args.plan_from:
+        source = args.plan_from.resolve()
+        if args.round != 5 or not (source / "E7.indices.pt").is_file():
+            parser.error("--plan-from requires round 5 and an existing E7.indices.pt")
+        previous = json.loads((source / "settings.json").read_text())
+        if previous.get("round") != 4 or any(previous.get(k) != settings[k] for k in
+                                             ("dataset", "snapshot", "world", "eval_tokens",
+                                              "calibration_steps", "calibration_length")):
+            parser.error("Use a matching round 4 directory and evaluation preset")
+        settings["plan_from"] = str(source)
+        reuse = ["--plan-from", str(source)]
     env["NPROC_PER_NODE"] = str(world)
     manifest = output / "settings.json"
     if manifest.exists() and json.loads(manifest.read_text()) != settings:
         parser.error("Settings differ from the previous sweep. Use a new output directory.")
     if not args.dry_run:
         output.mkdir(parents=True, exist_ok=True)
+        if reuse:
+            fingerprint = (source / "validation.sha256").read_text()
+            reference = output / "validation.sha256"
+            if reference.exists() and reference.read_text() != fingerprint:
+                parser.error("Round 4 validation fingerprint differs")
+            reference.write_text(fingerprint)
         manifest.write_text(json.dumps(settings, indent=2))
     if args.screen_only or args.teacher_only:
         print(f"Evaluation only, {eval_tokens:,} validation tokens, {world} GPUs, 8192 context", flush=True)
@@ -94,7 +115,7 @@ def main():
     if args.round >= 3:
         screen = output / "screen.done"
         run(prepare + evaluation + ["--round", str(args.round), "--steps", str(args.calibration_steps),
-                                    "--length", str(args.calibration_length), "--screen-tokens", str(eval_tokens)],
+                                    "--length", str(args.calibration_length), "--screen-tokens", str(eval_tokens)] + reuse,
             screen)
         if not args.dry_run:
             baseline.touch()

@@ -340,3 +340,69 @@ def test_round4_reuses_screen_for_cpt(tmp_path, monkeypatch):
     monkeypatch.setattr("sys.argv", args + ["--methods", "E23"])
     run.main()
     assert len(launches) == 2 and launches[1][0] == "bash" and "E23" in launches[1]
+
+
+def test_round5_stream_matches_materialized_ablation(tmp_path, monkeypatch):
+    from nanollm.exp.inkling import prepare, ROUND5
+    from nanollm.exp.inkling.isolation import combinations
+    from nanollm.exp.inkling.pruning import scores
+
+    torch.manual_seed(17)
+    cfg = InklingConfig(vocab_size=29, emb_dim=12, n_heads=4, n_kv_groups=2, head_dim=4,
+                        n_layers=6, block_size=2, core_start=2, core_end=4, num_experts=4,
+                        moe_intermediate_size=12, sliding_window=4, rel_extent=4)
+    teacher = prepare.evaluation_model(cfg, "cpu")
+    for param in teacher.parameters():
+        torch.nn.init.normal_(param, std=0.25)
+    target = replace(cfg, emb_dim=8, n_heads=2, n_kv_groups=1, moe_intermediate_size=6)
+    plan = make_plan(cfg, target, ((scores(b.mlp.down_proj), scores(b.attn.o_proj.weight))
+                                   for b in teacher.transformer.h))
+    x = torch.randint(0, 29, (1, 17))
+    before = teacher(x)
+    monkeypatch.setattr(prepare, "student_config", lambda method: target)
+    monkeypatch.setattr(prepare, "pretrain_loader", lambda *a, **kw: iter([(x[:, :-1], x[:, 1:])]))
+    for method, config, selected in combinations(cfg, target, plan):
+        assert (config.emb_dim == target.emb_dim) == ("H" in ROUND5[method])
+        assert (config.n_heads == target.n_heads) == ("A" in ROUND5[method])
+        assert (config.moe_intermediate_size == target.moe_intermediate_size) == ("M" in ROUND5[method])
+        student = prepare.evaluation_model(config, "cpu", stream_experts=True)
+        materialized = prepare.evaluation_model(config, "cpu")
+        transfer(student, teacher, selected, stream_experts=True)
+        transfer(materialized, teacher, selected)
+        assert student.num_scaling_params() == materialized.num_scaling_params()
+        assert len({b.mlp.down_proj.data_ptr() for b in student.transformer.h}) == 1
+        torch.testing.assert_close(student(x), materialized(x))
+    torch.testing.assert_close(teacher(x), before)
+    prepare.evaluate_base(teacher, "data", tmp_path, "cpu", 0, 1, 8192)
+    prepare.screen(teacher, plan, "data", tmp_path, "cpu", 0, 1, 8192, round_id=5)
+    with (tmp_path / "effects.csv").open() as stream:
+        penalties = list(csv.DictReader(stream))
+    with (tmp_path / "screen.csv").open() as stream:
+        gaps = {r["method"]: float(r["gap_bpt"]) for r in csv.DictReader(stream)}
+    assert set(gaps) == set(ROUND5)
+    assert sum(float(r["shapley_bpt"]) for r in penalties) == pytest.approx(gaps["E7"])
+    assert float(penalties[0]["added_last_bpt"]) == pytest.approx(gaps["E7"] - gaps["A4"])
+
+
+def test_round5_reuses_previous_plan(tmp_path, monkeypatch):
+    from nanollm.exp.inkling import run
+
+    (tmp_path / "model.safetensors").touch()
+    monkeypatch.setenv("NPROC_PER_NODE", "8")
+    monkeypatch.setenv("DATASET_ROOT", str(tmp_path))
+    monkeypatch.setenv("INKLING_TEACHER_PATH", str(tmp_path))
+    launches = []
+    monkeypatch.setattr(run.subprocess, "run", lambda command, **kwargs: launches.append(command))
+    old, new = tmp_path / "old", tmp_path / "new"
+    monkeypatch.setattr("sys.argv", ["run", "--round", "4", "--quick", "--screen-only", "--output", str(old)])
+    run.main()
+    (old / "E7.indices.pt").touch()
+    (old / "validation.sha256").write_text("fingerprint")
+    args = ["run", "--round", "5", "--quick", "--plan-from", str(old), "--output", str(new)]
+    monkeypatch.setattr("sys.argv", args + ["--screen-only"])
+    run.main()
+    assert len(launches) == 2 and launches[-1][-2:] == ["--plan-from", str(old)]
+    assert (new / "validation.sha256").read_text() == "fingerprint"
+    monkeypatch.setattr("sys.argv", args)
+    with pytest.raises(SystemExit):
+        run.main()

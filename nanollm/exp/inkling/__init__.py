@@ -50,7 +50,9 @@ REPAIRS = {
     "E23": "E22 + head",
 }
 ROUND4 = dict.fromkeys(REPAIRS, ROUND2["E7"])
-ROUNDS = {1: METHODS, 2: ROUND2, 3: ROUND3, 4: ROUND4}
+# Component combinations are evaluation-only, outside the CPT model registry.
+ROUND5 = {"A1": "H", "A2": "A", "A3": "M", "A4": "AM", "A5": "HM", "A6": "HA", "E7": "HAM"}
+ROUNDS = {1: METHODS, 2: ROUND2, 3: ROUND3, 4: ROUND4, 5: ROUND5}
 LAYOUTS = {**ROUND2, **ROUND3, **ROUND4}
 ALL_METHODS = {**METHODS, **dict.fromkeys(LAYOUTS, "Sensitivity"), **REPAIRS}
 

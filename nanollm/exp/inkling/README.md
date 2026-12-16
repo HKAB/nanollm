@@ -140,3 +140,28 @@ For example, compare E7 and E23 after 200 updates each if E23 looks promising.
 ```bash
 python -m nanollm.exp.inkling.run --round 4 --quick --methods E7 E23 --output .cache/inkling-repair
 ```
+
+## Round 5 — isolate the cost of each E7 cut
+
+This is an evaluation-only diagnostic. Use the Round 4 E7 indices to keep the channel identities fixed and skip calibration. The runner checks the dataset path, snapshot, world size, calibration settings, evaluation token budget and validation fingerprint against Round 4. Omit `--plan-from` to recalibrate from scratch in a fresh directory.
+
+```bash
+python -m nanollm.exp.inkling.run --round 5 --quick --screen-only \
+    --plan-from .cache/inkling-repair --output .cache/inkling-isolation
+cat .cache/inkling-isolation/effects.csv
+cat .cache/inkling-isolation/screen.csv
+```
+
+Each cut uses the original E7 sensitivity selection without reconstruction. H reduces residual width to 1,536. A keeps 12 query and 4 KV heads. M reduces each expert to 160 intermediate neurons. All runs retain 128 experts and route to eight per token.
+
+| Cut | Applied alone | Restore just this component in E7 |
+|---|---|---|
+| H | A1 | A4 (AM) |
+| A | A2 | A5 (HM) |
+| M | A3 | A6 (HA) |
+
+`screen.csv` reports the measured validation PPL, teacher KL and top-1 agreement. The full three-cut row should reproduce Round 4 E7, subject to numerical variation. If other settings such as the loop gate rank differ between Base and E7, the extra Control row holds these settings at E7 values with all three widths restored.
+
+`effects.csv` reports extra bits/token from applying each cut alone, applying it last, and averaging its marginal effect over the six possible orders (Shapley value). The average penalties sum to the E7 gap relative to Control, or Base if no extra control is needed. A positive added-last penalty measures how much loss is recovered by restoring that component alone. Compare this with the change in active and total parameter counts. This measures immediate pruning damage only. Validate any proposed new architecture after matched CPT.
+
+The diagnostic streams one layer of expert weights into shared GPU storage on every visit. Logical parameter counts describe equivalent fully allocated models. No diagnostic checkpoints are trained or exported. Streaming adds overhead, so these runtimes cannot be used for throughput comparisons.

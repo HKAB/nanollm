@@ -15,7 +15,7 @@ from nanollm.common import compute_cleanup, compute_init, print0
 from nanollm.dataloader import pretrain_loader
 from nanollm.inkling_init import initialize_from_inkling_mini, inkling_mini_student_config
 from nanollm.models.inkling import InklingModel
-from . import ALL_METHODS, ROUND2, ROUND3, ROUNDS, record_validation, student_config, validation_loss
+from . import ALL_METHODS, ROUND2, ROUND3, ROUND5, ROUNDS, record_validation, student_config, validation_loss
 from .pruning import instrument, loop_score, make_plan, scores, transfer
 
 
@@ -36,7 +36,7 @@ def load_teacher(snapshot, device, rank):
     return model
 
 
-def evaluation_model(cfg, device):
+def evaluation_model(cfg, device, *, stream_experts=False):
     with torch.device("meta"):
         model = InklingModel(cfg)
         for block in model.transformer.h:
@@ -45,7 +45,16 @@ def evaluation_model(cfg, device):
                 block.mlp.gate_up_proj = torch.nn.Parameter(block.mlp.gate_up_proj.bfloat16())
                 block.mlp.down_proj = torch.nn.Parameter(block.mlp.down_proj.bfloat16())
             block.attn.use_sdpa = True
+        if stream_experts:
+            for block in model.transformer.h[1:]:
+                block.mlp.gate_up_proj = block.mlp.down_proj = None
     model.to_empty(device=device)
+    if stream_experts:
+        # Distinct parameters for logical counts, one backing store for evaluation.
+        bank = model.transformer.h[0].mlp
+        for block in model.transformer.h[1:]:
+            block.mlp.gate_up_proj = torch.nn.Parameter(bank.gate_up_proj.detach(), requires_grad=False)
+            block.mlp.down_proj = torch.nn.Parameter(bank.down_proj.detach(), requires_grad=False)
     model.set_moe_backend("grouped_mm" if torch.device(device).type == "cuda" else "torch")
     return model.eval().requires_grad_(False)
 
@@ -141,6 +150,14 @@ def evaluate_base(model, dataset, output, device, rank, world, tokens):
 
 
 def candidates(model, sensitivity, dataset, device, round_id):
+    if round_id == 5:
+        from .isolation import combinations
+        for method, cfg, plan in combinations(model.config, student_config("E7"), sensitivity):
+            student = evaluation_model(cfg, device, stream_experts=True)
+            transfer(student, model, plan, stream_experts=True)
+            yield method, student, plan
+            del student
+        return
     if round_id == 4:
         from .reconstruct import variants
         cfg = student_config("E7")
@@ -175,7 +192,7 @@ def screen(model, sensitivity, dataset, output, device, rank, world, tokens, rou
         batches = pretrain_loader(1, 8192, "val", dataset, device=device)
         steps = tokens // (8192 * world)
         comparison = {}
-        if round_id == 4:
+        if round_id >= 4:
             bpt, count, fingerprint, comparison = validation_loss(student, batches, steps, teacher=model)
         else:
             bpt, count, fingerprint = validation_loss(student, batches, steps)
@@ -191,9 +208,10 @@ def screen(model, sensitivity, dataset, output, device, rank, world, tokens, rou
                 temp.replace(output / f"{method}.safetensors")
                 if method == "E7":
                     torch.save(plan, output / "E7.indices.pt")
-            else:
+            elif round_id == 3 or method == "E7":
                 torch.save(plan, output / f"{method}.indices.pt")
-            rows.append(dict(method=method, initialization=ALL_METHODS[method], **comparison,
+            label = ROUND5.get(method, "Full axes") if round_id == 5 else ALL_METHODS[method]
+            rows.append(dict(method=method, initialization=label, **comparison,
                              hidden=cfg.emb_dim, query_heads=cfg.n_heads,
                              expert_width=cfg.moe_intermediate_size, **counts, initial_ppl=2 ** bpt,
                              base_ppl=float(base["perplexity"]), gap_bpt=bpt - float(base["bits_per_token"])))
@@ -207,6 +225,9 @@ def screen(model, sensitivity, dataset, output, device, rank, world, tokens, rou
         if round_id == 4 and dist.is_initialized():
             dist.barrier()
     if rank == 0:
+        if round_id == 5:
+            from .isolation import effects
+            effects(rows, output)
         print0("Ranked by initial perplexity")
         for row in rows:
             print0(f"{row['method']:4} PPL {row['initial_ppl']:10.4f} | Base gap {row['gap_bpt']:.4f} bits/token")
@@ -222,11 +243,14 @@ def main():
     parser.add_argument("--round", type=int, choices=ROUNDS, default=1)
     parser.add_argument("--eval-tokens", type=int)
     parser.add_argument("--screen-tokens", type=int)
+    parser.add_argument("--plan-from", type=Path)
     parser.add_argument("--export", nargs="+", choices=ROUND3)
     parser.add_argument("--teacher-only", action="store_true")
     args = parser.parse_args()
     if (args.round >= 3) != bool(args.screen_tokens or args.export) or (args.screen_tokens and args.export):
         parser.error("Screening rounds require --screen-tokens or --export")
+    if args.plan_from and args.round != 5:
+        parser.error("Only round 5 can reuse the E7 plan")
     if args.export and args.round != 3:
         parser.error("Only round 3 exports from saved indices")
     if args.teacher_only and not args.eval_tokens:
@@ -248,9 +272,14 @@ def main():
     if args.teacher_only:
         compute_cleanup()
         return
-    print0(f"Calibrating on {args.steps * args.length * world:,} training tokens", flush=True)
-    batches = calibration_batches(args.dataset, device, args.length, rank)
-    sensitivity, loop = calibrate(model, batches, args.steps)
+    if args.plan_from:
+        sensitivity = torch.load(args.plan_from / "E7.indices.pt", map_location=device, weights_only=True)
+    else:
+        print0(f"Calibrating on {args.steps * args.length * world:,} training tokens", flush=True)
+        batches = calibration_batches(args.dataset, device, args.length, rank)
+        sensitivity, loop = calibrate(model, batches, args.steps)
+        if args.round == 5:
+            sensitivity = make_plan(model.config, student_config("E7"), zip(sensitivity[::2], sensitivity[1::2]))
     if args.screen_tokens:
         if dist.is_initialized():
             dist.barrier()
