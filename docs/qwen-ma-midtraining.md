@@ -14,7 +14,35 @@ That step represents 54.316B tokens at 1,048,576 tokens/update. The original
 The metadata at 51,800 carries the 50k validation result. These aggregate
 metrics give little evidence of recent gains and do not measure reasoning retention.
 
-## Spend the remaining 5.683B tokens on two stages
+## Option B dataset prepared on 24 December 2026
+
+Use only `/mnt/data/users/truongnp5/final_clean_data/midtrain_b/train` as the
+dataset root. The parent also contains intermediate Parquet files. The manifest
+records source files and counts. The current loader with seed 42 and eight ranks
+reads 400 training files and 8 validation files. Each rank has 942,080,000
+training tokens. A loader smoke test passed on every partition. There are
+7,536,640,000 train tokens and 9,789,440 validation tokens. Validation samples
+come from the previous public holdout and do not measure Vietnamese retention.
+
+At 1,048,576 predicted tokens/update, 7,153 updates predict 7,500,464,128 tokens.
+Starting at 51,800, stop mid-training at 58,953. Revise the cooldown schedule
+and reset the dataset cursor before starting. The old 57,220 target is obsolete.
+Training has not been launched.
+
+The training pool is 40% Vietnamese, 60% public. Of the public component,
+751,566,848 tokens are STEM vocabulary-selected English FineWeb-Edu blocks and
+45,809,664 are Swallow code from the prior corpus. The remainder comes from
+the earlier public sample and supplemental OpenMathReasoning, OpenCodeReasoning
+and Nemotron Science. Blocks are shuffled as 8,192-token units. Documents can
+cross block boundaries. Exact-text filtering of supplements and CORE filtering
+do not ensure full cross-source or evaluation decontamination.
+
+To rebuild into a fresh sibling directory with the existing training environment,
+run `bash bash/pretokenize/option_b.sh /mnt/data/users/truongnp5/final_clean_data/midtrain_b_rebuild`.
+The source manifest pins the revisions used for this run. A new build resolves
+OpenCodeReasoning again.
+
+## Earlier 5.683B budget proposal (superseded)
 
 Keep the existing Gemma 4 tokenizer and Muon state. Branch into a new tag
 with independent checkpoint retention. Read the source step from the old tag,

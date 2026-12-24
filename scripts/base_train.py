@@ -136,6 +136,7 @@ parser.add_argument("--profile-start-step", type=int, help="first zero-based opt
 parser.add_argument("--profile-steps", type=int, default=5, help="number of consecutive steps to capture with --profile-start-step")
 parser.add_argument("--no-compile", action="store_true", help="disable torch.compile (useful for debugging or unsupported hardware)")
 parser.add_argument("--logit-softcap", type=float, default=0.0, help="tanh softcap applied before cross-entropy loss (0 uses the model default)")
+parser.add_argument("--stage-from-tag", help="load weights, optimizer and step from another base tag, starting a new dataset and validation history")
 parser.add_argument("--resume-from-step", type=int, default=-1, help="resume training from this step (-1 = disable)")
 # Evaluation
 parser.add_argument("--eval-every", type=int, default=250, help="evaluate val loss every N steps (-1 = disable)")
@@ -167,6 +168,11 @@ parser.add_argument(
 parser.add_argument("--dataset-root", type=str, required=True, help="root of merged flat shards (output of pretokenize_and_merge.py)")
 add_checkpoint_retention_arg(parser)
 args = parser.parse_args()
+if args.stage_from_tag is not None:
+    if args.inkling or not args.stage_from_tag or not args.model_tag or args.resume_from_step < 0:
+        parser.error("--stage-from-tag requires a non-Inkling run with --model-tag and --resume-from-step")
+    if args.resume_from_step >= args.num_iterations:
+        parser.error("the stage must end after --resume-from-step")
 if args.inkling_init_weights and (not args.inkling_teacher_path or args.inkling_experiment):
     parser.error("--inkling-init-weights requires --inkling-teacher-path outside experiment sweeps")
 if args.inkling_experiment or args.inkling_experiment_dir:
@@ -268,6 +274,12 @@ if args.inkling:
     default_tag = "inkling_moe_mini" if args.inkling_teacher_path else "inkling_moe"
 output_dirname = args.model_tag or default_tag
 checkpoint_dir = os.path.join(base_dir, "base_checkpoints", output_dirname)
+resume_dir = checkpoint_dir
+if args.stage_from_tag:
+    resume_dir = os.path.join(base_dir, "base_checkpoints", args.stage_from_tag)
+    if os.path.realpath(resume_dir) == os.path.realpath(checkpoint_dir):
+        parser.error("--stage-from-tag must differ from the output tag")
+    print0(f"Starting new dataset from {resume_dir}, saving to {checkpoint_dir}")
 resuming = args.resume_from_step != -1
 if args.inkling and resuming:
     model, tokenizer, meta_data = build_model(checkpoint_dir, args.resume_from_step, device, "train")
@@ -335,7 +347,7 @@ print0(f"Vocab size: {vocab_size:,}")
 if resuming and not args.inkling:
     print0(f"Resuming optimization from step {args.resume_from_step}")
     model_data, optimizer_data, meta_data = load_checkpoint(
-        checkpoint_dir,
+        resume_dir,
         args.resume_from_step,
         device,
         load_optimizer=True,
@@ -590,7 +602,7 @@ if scaler is not None:
 
 # -----------------------------------------------------------------------------
 # Initialize the DataLoaders for train/val
-dataloader_resume_state_dict = None if not resuming else meta_data["dataloader_state_dict"]
+dataloader_resume_state_dict = None if not resuming or args.stage_from_tag else meta_data["dataloader_state_dict"]
 
 print0(f"Pretokenized dataset root: {args.dataset_root}")
 trace_range = nullcontext
@@ -625,8 +637,8 @@ if not resuming:
 else:
     step = meta_data["step"]
     loop_state = meta_data["loop_state"]
-    val_loss = meta_data["val_loss"]
-    min_val_loss = loop_state["min_val_loss"]
+    val_loss = None if args.stage_from_tag else meta_data["val_loss"]
+    min_val_loss = float("inf") if args.stage_from_tag else loop_state["min_val_loss"]
     smooth_train_loss = loop_state["smooth_train_loss"]
     total_training_time = loop_state["total_training_time"]
 
@@ -780,7 +792,7 @@ while True:
         perf.begin_step(step, captured=captured)
 
     # once in a while: evaluate the val loss (all ranks participate)
-    if args.eval_every > 0 and (last_step or step % args.eval_every == 0):
+    if args.eval_every > 0 and (last_step or step % args.eval_every == 0 or (args.stage_from_tag and step == args.resume_from_step)):
         with perf_phase("validation"), trace_range("validation"):
             val_loss = run_validation(eval_steps)
             if not args.wandb_only_metrics:
