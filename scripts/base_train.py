@@ -617,7 +617,8 @@ build_val_loader = lambda: pretrain_loader(
     args.device_batch_size, args.max_seq_len, split="val",
     dataset_root=args.dataset_root, device=device,
 )
-x, y, dataloader_state_dict = next(train_loader) # kick off load of the very first batch of data
+x, y, prefetched_state = next(train_loader)
+dataloader_state_dict = dataloader_resume_state_dict
 
 # -----------------------------------------------------------------------------
 # Training loop
@@ -935,7 +936,10 @@ while True:
             timing_events["backward"].append((phase_start, phase_end))
         phase_start = record_cuda_event() if timing_enabled else None
         with perf_oom("next_batch", micro_step), trace_range("train/next_batch"):
-            x, y, dataloader_state_dict = next(train_loader) # prefetch the next batch while the GPU is busy with forward/backward
+            # The loader resumes after the saved row group. Save the consumed
+            # batch, so a prefetch at a group boundary never skips the next group.
+            dataloader_state_dict = prefetched_state
+            x, y, prefetched_state = next(train_loader)
         if timing_enabled:
             phase_end = record_cuda_event()
             timing_events["data"].append((phase_start, phase_end))
