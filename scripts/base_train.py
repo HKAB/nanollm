@@ -75,7 +75,7 @@ from nanollm.models.inkling import InklingConfig, InklingModel
 from nanollm.loss_eval import evaluate_loss
 from nanollm.models.qwen import Linear, Qwen3_5Model
 from nanollm.profiler import CudaModuleProfiler, CudaModuleRanges
-from nanollm.training_perf import TrainingPerfRecorder
+from nanollm.training_perf import TrainingPerfRecorder, UpdateMetrics, global_step_loss
 from nanollm.tokenizer import get_tokenizer
 from nanollm.cuda_memory import reclaim_cuda_cache
 from scripts.base_eval import evaluate_core
@@ -633,15 +633,15 @@ if not resuming:
     step = 0
     val_loss = None # will be set if eval_every > 0
     min_val_loss = float("inf")
-    smooth_train_loss = 0 # EMA of training loss
     total_training_time = 0 # total wall-clock time of training
 else:
     step = meta_data["step"]
     loop_state = meta_data["loop_state"]
     val_loss = None if args.stage_from_tag else meta_data["val_loss"]
     min_val_loss = float("inf") if args.stage_from_tag else loop_state["min_val_loss"]
-    smooth_train_loss = loop_state["smooth_train_loss"]
     total_training_time = loop_state["total_training_time"]
+
+metrics = UpdateMetrics(loop_state if resuming and not args.stage_from_tag else None)
 
 # Figure out the needed gradient accumulation micro-steps to reach the desired total batch size per step
 tokens_per_fwdbwd = args.device_batch_size * args.max_seq_len # tokens per iteration for a single rank
@@ -832,7 +832,8 @@ while True:
                     "dataloader_state_dict": dataloader_state_dict,
                     "loop_state": { # all loop state (other than step) so that we can resume training
                         "min_val_loss": min_val_loss,
-                        "smooth_train_loss": smooth_train_loss,
+                        "smooth_train_loss": metrics.ema,
+                        "global_loss_steps": metrics.count,
                         "total_training_time": total_training_time,
                     },
                 },
@@ -912,6 +913,7 @@ while True:
         "grad_clip": [], "optimizer": [],
     }
     component_timer = None
+    micro_losses = []
     for micro_step in range(grad_accum_steps):
         if timing_enabled and micro_step == 0 and args.profile_module:
             component_timer = CudaModuleProfiler(orig_model, args.profile_module)
@@ -923,7 +925,7 @@ while True:
             timing_events["forward"].append((phase_start, phase_end))
         if component_timer is not None:
             component_timer.close()
-        train_loss = loss.detach() # for logging
+        micro_losses.append(loss.detach())
         loss = loss / grad_accum_steps # each .backward() is a grad sum => normalize loss here
         phase_start = record_cuda_event() if timing_enabled else None
         with perf_oom("backward", micro_step), trace_range("train/backward"):
@@ -991,36 +993,27 @@ while True:
         moe_load_imbalance = orig_model.update_moe_expert_bias(args.moe_bias_update_rate)
     model.zero_grad(set_to_none=True)
     with perf_oom("loss_readback_and_sync"), trace_range("train/loss_readback_and_sync"):
-        train_loss_f = train_loss.item() # .item() is a CPU-GPU sync point
+        train_loss_f = global_step_loss(micro_losses)
         synchronize()
     t1 = time.perf_counter()
     dt = t1 - t0
     # -------------------------------------------------------------------------
 
     # logging (CPU action only)
-    ema_beta = 0.9 # EMA decay factor for some smoothing just for nicer logging
-    smooth_train_loss = ema_beta * smooth_train_loss + (1 - ema_beta) * train_loss_f # EMA the training loss
-    debiased_smooth_loss = smooth_train_loss / (1 - ema_beta**(step + 1)) # debias the EMA
-    pct_done = 100 * step / num_iterations
+    completed = step + 1
+    debiased_smooth_loss, eta_seconds = metrics.update(train_loss_f, dt, num_iterations - completed)
+    pct_done = 100 * completed / num_iterations
     tok_per_sec = int(total_batch_size / dt)
     flops_per_sec = num_flops_per_token * total_batch_size / dt
     mfu = 100 * flops_per_sec / (gpu_peak_flops * ddp_world_size)
     if step > 10:
         total_training_time += dt # only count the time after the first 10 steps
-    # Calculate ETA based on average time per step (excluding first 10 steps)
-    steps_done = step - 10
-    if steps_done > 0:
-        avg_time_per_step = total_training_time / steps_done
-        remaining_steps = num_iterations - step
-        eta_seconds = remaining_steps * avg_time_per_step
-        eta_str = f" | eta: {eta_seconds/60:.1f}m"
-    else:
-        eta_str = ""
+    eta_str = f" | eta: {eta_seconds/60:.1f}m"
     epoch = f"ep{dataloader_state_dict['epoch']} pq{dataloader_state_dict['pq_idx']} rg{dataloader_state_dict['rg_idx']}"
     current_memory_gib = get_current_memory() / (1024**3)
     peak_memory_gib = get_max_memory() / (1024**3)
     if not args.wandb_only_metrics:
-        print0(f"step {step:05d}/{num_iterations:05d} ({pct_done:.2f}%) | loss: {debiased_smooth_loss:.6f} | lrm: {lrm:.2f} | dt: {dt * 1000:.2f}ms | tok/sec: {tok_per_sec:,} | bf16_mfu: {mfu:.2f}% | memory: {current_memory_gib:.2f}/{peak_memory_gib:.2f} GiB | epoch: {epoch} | total time: {total_training_time/60:.2f}m{eta_str}")
+        print0(f"step {step:05d}/{num_iterations:05d} ({pct_done:.2f}%) | loss: {train_loss_f:.6f} | loss_ema: {debiased_smooth_loss:.6f} | lrm: {lrm:.2f} | dt: {dt * 1000:.2f}ms | tok/sec: {tok_per_sec:,} | bf16_mfu: {mfu:.2f}% | memory: {current_memory_gib:.2f}/{peak_memory_gib:.2f} GiB | epoch: {epoch} | total time: {total_training_time/60:.2f}m{eta_str}")
     if timing_enabled:
         phase_ms = {
             category: sum(start.elapsed_time(end) for start, end in pairs)
@@ -1057,7 +1050,9 @@ while True:
             "step": step,
             "total_training_flops": flops_so_far,
             "total_training_time": total_training_time,
-            "train/loss": debiased_smooth_loss,
+            "train/loss": train_loss_f,
+            "train/loss_ema": debiased_smooth_loss,
+            "train/eta_seconds": eta_seconds,
             "train/lrm": lrm,
             "train/grad_norm": grad_norm,
             "train/dt": dt,

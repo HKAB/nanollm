@@ -4,6 +4,7 @@ import json
 import logging
 import socket
 import subprocess
+from collections import deque
 from contextlib import contextmanager
 from pathlib import Path
 from time import perf_counter
@@ -11,6 +12,38 @@ from time import perf_counter
 import torch
 
 from nanollm.cuda_memory import sample_cuda_memory
+
+
+def global_step_loss(micro_losses):
+    """Mean over equal-sized, unmasked pretraining microbatches on all ranks."""
+    value = torch.stack(micro_losses).float().mean()
+    if torch.distributed.is_initialized():
+        torch.distributed.all_reduce(value)
+        value.div_(torch.distributed.get_world_size())
+    return value.item()
+
+
+class UpdateMetrics:
+    """Keep the loss EMA across compatible resumes, timing only within this process."""
+
+    def __init__(self, state=None):
+        # Older checkpoints averaged just the last local microbatch.
+        state = state or {}
+        self.count = state.get("global_loss_steps", 0)
+        self.ema = state["smooth_train_loss"] if self.count else 0.0
+        self.durations = deque(maxlen=50)
+        self.warmed_up = False
+
+    def update(self, loss, seconds, remaining):
+        self.count += 1
+        self.ema = 0.9 * self.ema + 0.1 * loss
+        self.durations.append(seconds)
+        # Discard the startup/compilation outlier once a second sample exists.
+        if len(self.durations) == 2 and not self.warmed_up:
+            self.durations.popleft()
+            self.warmed_up = True
+        eta = remaining * sum(self.durations) / len(self.durations)
+        return self.ema / (1 - 0.9 ** self.count), eta
 
 
 def git_revision():

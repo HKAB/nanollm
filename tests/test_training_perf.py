@@ -107,3 +107,42 @@ def test_gpu_memory_report_preserves_failed_rank_and_step(tmp_path, monkeypatch)
     assert "Step 21 · rank 1 · backward · microbatch 3" in html
     assert "Tried to allocate 8.00 GiB" in html
     assert "oom-rank-00001-step-000021.pickle" in html
+
+
+def test_resumed_eta_and_global_ema():
+    stats = training_perf.UpdateMetrics({"smooth_train_loss": 999, "total_training_time": 300000})
+    loss, eta = stats.update(2, 30, 912)
+    assert loss == pytest.approx(2)
+    assert eta == 912 * 30
+    loss, eta = stats.update(4, 9.5, 911)
+    assert loss == pytest.approx((2 * 0.9 + 4) / 1.9)
+    assert eta == 911 * 9.5
+    resumed = training_perf.UpdateMetrics({"smooth_train_loss": stats.ema, "global_loss_steps": stats.count})
+    assert resumed.update(1, 5, 0) == stats.update(1, 5, 0)
+    for _ in range(50):
+        loss, eta = stats.update(1, 8, 2)
+    assert eta == 16
+
+
+def test_step_loss_reduces_microbatches_and_ranks(monkeypatch):
+    def reduce(value):
+        assert value.item() == 3
+        value.add_(7)  # Second rank's microbatch mean.
+
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
+    monkeypatch.setattr(torch.distributed, "get_world_size", lambda: 2)
+    monkeypatch.setattr(torch.distributed, "all_reduce", reduce)
+    assert training_perf.global_step_loss([torch.tensor(1.), torch.tensor(5.)]) == 5
+
+
+def test_qwen_ma_attention_flops():
+    from types import SimpleNamespace
+    from nanollm.models.qwen import Qwen3_5Model, Qwen3_5ModelConfig
+
+    config = Qwen3_5ModelConfig(
+        vocab_size=262144, emb_dim=2048, hidden_dim=6144,
+        layer_types=["linear_attention"] * 18 + ["full_attention"] * 6,
+    )
+    model = SimpleNamespace(config=config)
+    for length, per_token in [(8192, 12177408000), (32768, 13989347328)]:
+        assert Qwen3_5Model.estimate_flops(model, 8, length) == 8 * length * per_token

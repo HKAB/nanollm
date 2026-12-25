@@ -826,7 +826,11 @@ class Qwen3_5Model(nn.Module):
         # Total attention flops
         num_full_attn_layers = sum(1 for t in self.config.layer_types if t == "full_attention")
         num_gdn_layers = sum(1 for t in self.config.layer_types if t == "linear_attention")
-        attention_flops = full_attn_per_layer * num_full_attn_layers + gdn_attn_per_layer * num_gdn_layers
+        # Both estimates above are per query position across the batch. The
+        # sequence length inside the attention BMM counts keys per query.
+        attention_flops = seq_len * (
+            full_attn_per_layer * num_full_attn_layers + gdn_attn_per_layer * num_gdn_layers
+        )
 
         # Dense MLP
         layers = self.config.n_layers

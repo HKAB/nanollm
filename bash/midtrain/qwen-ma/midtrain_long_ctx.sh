@@ -8,8 +8,12 @@ export NANOLLM_CORE_DATASET="${NANOLLM_CORE_DATASET:-HKAB/nanollm-core}"
 export PYTORCH_ALLOC_CONF=expandable_segments:True
 root="${DATASET_ROOT:-/mnt/data/users/truongnp5/final_clean_data/long_ctx_32k/train}"
 source_tag=qwen-ma-2b-midtrain-b
-tag=qwen-ma-2b-long-32k
+tag=qwen-ma-2b-long-32k-gc2
 start=58953
+if [[ -n ${RETRAIN_ID:-} ]]; then
+    [[ $RETRAIN_ID =~ ^[a-zA-Z0-9_-]+$ ]] || { echo "Invalid RETRAIN_ID" >&2; exit 1; }
+    tag+="-$RETRAIN_ID"
+fi
 if [[ ${PROBE:-0} == 1 ]]; then tag+=-probe; fi
 
 settings=$(python3 - "$NANOLLM_CACHE_DIR/base_checkpoints" "$source_tag" "$tag" "$root" "$start" <<'PY'
@@ -39,19 +43,13 @@ def complete(folder,step):
     return zipfile.is_zipfile(folder/f"model_{step:06}.pt") and all(
         zipfile.is_zipfile(folder/f"optim_{step:06}_rank{i}.pt") for i in range(8))
 
-for path in sorted((base/tag).glob("meta_*.json"),reverse=True):
-    step = int(path.stem.split("_")[1])
-    if not complete(base/tag,step):
-        continue
-    cfg = json.loads(path.read_text())["user_config"]
-    if Path(cfg["dataset_root"]).resolve()!=data.resolve() or cfg["num_iterations"]!=end:
-        sys.exit("Existing run has a different dataset or schedule")
-    break
-else:
-    step = start
-    if not complete(base/source,start):
-        sys.exit(f"Wait for the complete {source} checkpoint at {start}")
-    cfg = json.loads((base/source/f"meta_{step:06}.json").read_text())["user_config"]
+# A fresh stage must never reuse or overwrite a previous 32K run.
+if (base/tag).exists() and any((base/tag).iterdir()):
+    sys.exit(f"Output directory already in use: {base/tag}. Set RETRAIN_ID to a new suffix.")
+step = start
+if not complete(base/source,start):
+    sys.exit(f"Wait for the complete {source} checkpoint at {start}")
+cfg = json.loads((base/source/f"meta_{step:06}.json").read_text())["user_config"]
 print(step)
 print(end)
 # Existing trainer computes the multiplier against the global step.
@@ -67,9 +65,7 @@ PY
 mapfile -t values <<< "$settings"
 step=${values[0]}
 end=${values[1]}
-if (( step >= end )); then echo "$tag already complete at step $step"; exit 0; fi
-extra=()
-if (( step == start )); then extra+=(--stage-from-tag "$source_tag"); fi
+extra=(--stage-from-tag "$source_tag")
 if [[ ${COMPILE:-0} != 1 ]]; then extra+=(--no-compile); fi
 if [[ ${OFFLOAD:-0} == 1 ]]; then extra+=(--optimizer-state-offload); fi
 cmd=(torchrun --standalone --nproc-per-node=8 -m scripts.base_train --
@@ -81,7 +77,7 @@ cmd=(torchrun --standalone --nproc-per-node=8 -m scripts.base_train --
     --embedding-lr 1e-5 --unembedding-lr 3e-5 --matrix-lr 3e-5 --scalar-lr 3e-5
     --warmup-steps 0 --warmdown-ratio "${values[2]}" --final-lr-frac 0.05
     --optimizer muon --weight-decay 0.1 --linear-cross-entropy-backend liger
-    --gradient-checkpointing --gradient-checkpointing-interval 1
+    --gradient-checkpointing --gradient-checkpointing-interval 2
     --eval-every 100 --eval-tokens 1048576 --core-metric-every -1 --sample-every -1
     --save-every 50 --max-checkpoints 3 "$@")
 echo "$tag: $step -> $end, $((end-step)) updates remaining"
