@@ -7,21 +7,21 @@ import torch
 from tokenizers import Tokenizer, models, pre_tokenizers
 
 from nanollm.tokenizers.gemma4_tokenizer import Gemma4Tokenizer, TurnStops
-from tasks.rl.ifbench import IFBench, break_ties
-
-
-def test_spoken_style_only_breaks_positive_ties():
-    texts = ["Đúng", "Đúng\nnhé", "- Đúng", "**Dạ**, đúng", "abc", "Dạ", "abc"]
-    scores = [1, 1, 1, 1, 0, 0, 0.99999]
-    result = break_ties(scores, texts, 1e-4)
-    assert result[0] == 1
-    assert result[0] > result[1] > result[2] > result[3] > result[6]
-    assert result[4:] == scores[4:]
+from tasks.rl.ifbench import IFBench
 
 
 def write_split(root, split, ids):
     row = {"prompt": "Xin chào", "instruction_id_list": ids, "kwargs": [{} for _ in ids]}
     (root / f"{split}.jsonl").write_text(json.dumps(row) + "\n", encoding="utf-8")
+
+
+@pytest.mark.parametrize("shaped", [False, True])
+def test_reward_depends_only_on_requested_constraints(tmp_path, shaped):
+    pytest.importorskip("ifbench.instructions_registry")
+    write_split(tmp_path, "train", ["punctuation:no_comma"])
+    task = IFBench(tmp_path, "train", shaped=shaped)
+    texts = ["Đúng", "Dạ đúng", "- Đúng", "Đúng\nnhé", "Dạ, đúng"]
+    assert task.group_rewards(task[0], texts) == [1, 1, 1, 1, 0]
 
 
 def test_strict_and_shaped_ifbench(tmp_path):
@@ -34,7 +34,7 @@ def test_strict_and_shaped_ifbench(tmp_path):
     assert task.score(row, "**{}**", shaped=True) == pytest.approx(0.575)
     assert not task.evaluate(row, "**{}**")
     assert task.evaluate(row, "{}")
-    assert task.group_rewards(row, ["{}", "{\n}"]) == pytest.approx([1, 0.9999])
+    assert task.group_rewards(row, ["{}", "{\n}"]) == [1, 1]
 
 
 def tiny_tokenizer():
@@ -54,7 +54,7 @@ def test_ma_generation_prefix_and_stop():
     assert tokenizer.get_eos_token_ids() == {2}
 
 
-def test_ifbench_nanovllm_step(tmp_path, monkeypatch):
+def test_ifbench_nanovllm_step(tmp_path, monkeypatch, capsys):
     pytest.importorskip("ifbench.instructions_registry")
     from nanollm.checkpoint_manager import load_model, save_checkpoint
     from nanollm.models.qwen import Qwen3_5ModelConfig, Qwen3_5Model
@@ -81,6 +81,9 @@ def test_ifbench_nanovllm_step(tmp_path, monkeypatch):
         "--device-batch-size", "2", "--eval-every", "1", "--lr", "1e-4",
     ])
     chat_rl_grpo.main()
+    summary = next(line for line in capsys.readouterr().out.splitlines() if line.startswith("Round 1/"))
+    assert "avg completion: 1.0 tokens | truncated:" in summary
+    assert "prompts/s | ETA 0:00:00" in summary
     updated, _, meta = load_model("rl", torch.device("cpu"), phase="eval", model_tag="smoke")
     assert meta["step"] == 1 and meta["user_config"]["ratio_level"] == "token"
     assert torch.isfinite(updated.lm_head.weight).all()

@@ -46,6 +46,6 @@ bash bash/rl/qwen-ma/rl.sh
 
 The launcher loads the latest OPD step. Pass `--model-step N` to select one, or set `MODEL_SOURCE=sft` and the corresponding SFT tag. Each round samples eight answers per prompt for 16 prompts across all ranks using nanoVLLM. The prompt count must divide evenly across ranks. GRPO uses the recorded token log probabilities, per-prompt normalized advantages, token-level clipping and AdamW at an initial learning rate of 1e-6.
 
-The strict reward is the fraction of instructions satisfied. Use `--ifbench-reward shaped` for 0.15 credit per loose-only match. Within positive ties, the reference spoken-style penalty favors answers without a leading “Dạ”, then fewer bullets and line breaks. Set `--style-weight 0` to disable the default 0.0001 penalty. Validation always requires every instruction to pass strictly.
+The strict reward is the fraction of instructions satisfied. Use `--ifbench-reward shaped` for 0.15 credit per loose-only match. Equally compliant answers receive identical rewards. Validation always requires every instruction to pass strictly.
 
 Checkpoints go to `$NANOLLM_CACHE_DIR/chatrl_checkpoints/$SAVE_TAG`. The default tag includes a timestamp. The launcher retains three checkpoints and saves weights, tokenizer and metadata. Loading with `MODEL_SOURCE=rl` starts a new optimizer.

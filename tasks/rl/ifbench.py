@@ -2,7 +2,6 @@
 
 import json
 import logging
-import re
 from pathlib import Path
 
 logger = logging.getLogger(__name__)
@@ -17,35 +16,8 @@ def _loose_variants(text):
         yield value.replace("*", "")
 
 
-def _style(text):
-    """Prefer no leading Dạ, fewer bullets, then fewer line breaks."""
-    plain = text.lstrip(" \t\r\n*_>`-+•‣▪◦\"'“”‘’([{")
-    return (
-        bool(re.match(r"dạ\b", plain.casefold())),
-        len(re.findall(r"(?m)^\s*(?:[-+*•‣▪◦]|(?:\d+|[A-Za-z])[.)])\s+", text)),
-        len(re.findall(r"\r\n?|\n", text)),
-    )
-
-
-def break_ties(scores, texts, weight):
-    """Rank equal positive scores within one prompt without crossing score levels."""
-    result = scores.copy()
-    previous = 0.0
-    for score in sorted(set(scores)):
-        indices = [i for i, value in enumerate(scores) if value == score]
-        if score > 0 and len(indices) > 1:
-            keys = {i: _style(texts[i]) for i in indices}
-            order = sorted(set(keys.values()))
-            if len(order) > 1:
-                penalty = min(weight, (score - previous) / 2) / (len(order) - 1)
-                for i, key in keys.items():
-                    result[i] -= penalty * order.index(key)
-        previous = score
-    return result
-
-
 class IFBench:
-    def __init__(self, root, split, *, shaped=False, style_weight=1e-4):
+    def __init__(self, root, split, *, shaped=False):
         try:
             from ifbench.instructions_registry import INSTRUCTION_DICT
         except ImportError as exc:
@@ -53,7 +25,6 @@ class IFBench:
 
         self.registry = INSTRUCTION_DICT
         self.shaped = shaped
-        self.style_weight = style_weight
         self.rows = []
         path = Path(root) / f"{split}.jsonl"
         with path.open(encoding="utf-8") as stream:
@@ -105,8 +76,7 @@ class IFBench:
         return total / len(ids)
 
     def group_rewards(self, row, texts):
-        scores = [self.score(row, text, shaped=self.shaped) for text in texts]
-        return break_ties(scores, texts, self.style_weight) if self.style_weight else scores
+        return [self.score(row, text, shaped=self.shaped) for text in texts]
 
     def evaluate(self, row, text):
         return self.score(row, text) == 1.0

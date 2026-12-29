@@ -5,8 +5,10 @@ import itertools
 import math
 import os
 import re
-from pathlib import Path
+from collections import deque
 from contextlib import contextmanager
+from datetime import timedelta
+from pathlib import Path
 from time import perf_counter
 from types import SimpleNamespace
 
@@ -80,7 +82,6 @@ def main():
     parser.add_argument("--task", choices=("gsm8k", "ifbench"), default="gsm8k")
     parser.add_argument("--dataset-root", help="IFBench directory with train.jsonl and val.jsonl")
     parser.add_argument("--ifbench-reward", choices=("strict", "shaped"), default="strict")
-    parser.add_argument("--style-weight", type=float, default=1e-4, help="IFBench spoken-style tie penalty")
     parser.add_argument("--save-tag", help="Save native RL checkpoints under this run tag")
     # Model loading
     parser.add_argument("--model-source", choices=("base", "sft", "opd", "rl"),
@@ -154,12 +155,9 @@ def main():
     if ifbench:
         if not args.dataset_root or use_transformers:
             parser.error("IFBench requires --dataset-root and native nanoVLLM rollouts")
-        if not 0 <= args.style_weight <= 0.01:
-            parser.error("--style-weight must be between 0 and 0.01")
         from tasks.rl.ifbench import IFBench
 
-        train_task = IFBench(args.dataset_root, "train", shaped=args.ifbench_reward == "shaped",
-                             style_weight=args.style_weight)
+        train_task = IFBench(args.dataset_root, "train", shaped=args.ifbench_reward == "shaped")
         val_task = IFBench(args.dataset_root, "val") if evaluate else None
     else:
         from tasks.sft.gsm8k import GSM8K
@@ -297,6 +295,7 @@ def main():
                     tokens = tokens[:tokens.index(eos_id) + 1]
                 outputs.append(SimpleNamespace(
                     output_token_ids=tokens,
+                    finish_reason="eos" if eos_id in tokens else "length",
                     token_logprobs=None if sampled is None else sampled[i, :len(tokens)],
                 ))
             return outputs
@@ -399,7 +398,8 @@ def main():
             advantages.append((group_rewards - group_rewards.mean()) / (group_rewards.std(unbiased=False) + 1e-4))
 
         release_rollout_cache()
-        return sequences, old_logprobs, torch.cat(rewards), torch.cat(advantages), sample
+        truncated = sum(output.finish_reason == "length" for output in outputs)
+        return sequences, old_logprobs, torch.cat(rewards), torch.cat(advantages), sample, truncated
 
     def collate_rollouts(sequences, old_logprobs, indices):
         inputs = [sequences[i][:-1] for i in indices]
@@ -459,6 +459,7 @@ def main():
     rank_indices = itertools.cycle(range(ddp_rank, len(train_task), ddp_world_size))
     print0(f"{num_steps} rounds | {args.rollout_prompts * args.num_samples} completions per round")
 
+    recent_rounds = deque(maxlen=20)
     for step in range(num_steps):
         model.eval()
         if engine is not None:
@@ -483,12 +484,16 @@ def main():
                 **log_passk,
             })
 
+        # Time between round summaries includes later evaluations and checkpoint writes.
+        # Exclude startup and the initial validation pass.
+        if step == 0:
+            round_start = perf_counter()
         timings = {name: [] for name in ("rollout", "reward", "forward", "backward")}
         round_number = step + 1
         log_sample = master_process and args.sample_every > 0 and (
             round_number == 1 or round_number % args.sample_every == 0
         )
-        sequences, old_logprobs, rewards, advantages, sample = collect_rollouts(
+        sequences, old_logprobs, rewards, advantages, sample, truncated = collect_rollouts(
             step, rank_indices, timings, log_sample=log_sample,
         )
         if ifbench:
@@ -533,10 +538,12 @@ def main():
             rewards.new_tensor(sum(lp.numel() for lp in old_logprobs)),
             rewards.new_tensor(generation_stats.get("decode_steps", 0)),
             rewards.new_tensor(generation_stats.get("decode_tokens", 0)),
+            rewards.new_tensor(truncated),
         ))
         if ddp:
             dist.all_reduce(stats, op=dist.ReduceOp.SUM)
-        loss_sum, entropy_sum, reward_sum, advantage_sum, advantage_sq_sum, rollout_tokens, decode_steps, decode_tokens = stats.tolist()
+        (loss_sum, entropy_sum, reward_sum, advantage_sum, advantage_sq_sum,
+         rollout_tokens, decode_steps, decode_tokens, truncated) = stats.tolist()
         count = num_rollouts * ddp_world_size
         loss = loss_sum / count
         entropy = entropy_sum / count
@@ -555,8 +562,20 @@ def main():
         timing_logs = summarize_timings(timings)
         rollout_seconds = timing_logs["timing/rollout_max_s"]
         rollout_tok_per_sec = rollout_tokens / rollout_seconds if rollout_seconds > 0 else 0.0
+        now = perf_counter()
+        round_seconds = now - round_start
+        round_start = now
+        recent_rounds.append(round_seconds)
+        mean_seconds = sum(recent_rounds) / len(recent_rounds)
+        eta_seconds = (num_steps - round_number) * mean_seconds
+        eta = timedelta(seconds=math.ceil(eta_seconds))
+        prompts_per_sec = args.rollout_prompts / round_seconds
         logs.update(timing_logs)
         logs.update({
+            "timing/round_s": round_seconds,
+            "timing/eta_s": eta_seconds,
+            "train/prompts_per_second": prompts_per_sec,
+            "rollout/truncated_fraction": truncated / count,
             "rollout/generated_tokens": int(rollout_tokens),
             "rollout/tokens_per_second": rollout_tok_per_sec,
         })
@@ -565,7 +584,13 @@ def main():
             average_decode_batch = decode_tokens / decode_steps
             logs["rollout/average_decode_batch_size"] = average_decode_batch
             timing_text += f" | avg decode batch: {average_decode_batch:.1f}"
-        print0(f"Round {round_number}/{num_steps} | loss: {loss:.6f} | reward: {reward:.4f} | entropy: {entropy:.4f} | {rollout_tok_per_sec:.1f} rollout tok/s | {timing_text}")
+        print0(
+            f"Round {round_number}/{num_steps} | loss: {loss:.6f} | reward: {reward:.4f} | entropy: {entropy:.4f}"
+            f" | {rollout_tok_per_sec:.1f} rollout tok/s | {timing_text}"
+            f" | avg completion: {rollout_tokens / count:.1f} tokens | truncated: {truncated / count:.1%}"
+            f" | round: {round_seconds:.2f}s | {prompts_per_sec:.2f} prompts/s | ETA {eta}",
+            flush=True,
+        )
         if sample is not None:
             for field in ("prompt", "completion", "expected_answer"):
                 value = str(sample[field])
