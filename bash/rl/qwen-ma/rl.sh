@@ -18,11 +18,11 @@ exec torchrun --standalone --nproc-per-node="${NPROC_PER_NODE:-8}" -m scripts.ch
     --model-tag "$MODEL_TAG" \
     --run "${RUN_NAME:-qwen-ma-ifbench-grpo}" \
     --ratio-level token \
-    --rollout-prompts 16 --num-samples 8 \
-    --rollout-batch-size 16 --minibatch-size 16 --device-batch-size 1 \
-    --max-new-tokens 512 \
-    --lr 1e-6 \
-    --eval-every 100 --eval-examples 64 \
+    --rollout-prompts 128 --num-samples 8 \
+    --rollout-batch-size 128 --minibatch-size 64 --device-batch-size 2 \
+    --max-new-tokens 1024 \
+    --lr 5e-7 \
+    --eval-every 20 --eval-examples 128 \
     --save-tag "${SAVE_TAG:-qwen-ma-grpo-$(date +%Y%m%d-%H%M%S)}" \
-    --save-every 100 --max-checkpoints 3 \
+    --save-every 25 --max-checkpoints 3 \
     "$@"

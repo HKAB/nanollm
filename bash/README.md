@@ -37,15 +37,19 @@ export MODEL_TAG=your-opd-checkpoint-tag
 
 # Quick check with one GPU and no checkpoint writes
 NPROC_PER_NODE=1 RUN_NAME=dummy bash bash/rl/qwen-ma/rl.sh \
-    --rollout-prompts 2 --num-samples 4 --max-steps 1 \
+    --rollout-prompts 2 --num-samples 4 --rollout-batch-size 8 --max-steps 1 \
     --max-new-tokens 64 --eval-examples 2 --save-every 0
 
 # One epoch on eight GPUs
 bash bash/rl/qwen-ma/rl.sh
 ```
 
-The launcher loads the latest OPD step. Pass `--model-step N` to select one, or set `MODEL_SOURCE=sft` and the corresponding SFT tag. Each round samples eight answers per prompt for 16 prompts across all ranks using nanoVLLM. The prompt count must divide evenly across ranks. GRPO uses the recorded token log probabilities, per-prompt normalized advantages, token-level clipping and AdamW at an initial learning rate of 1e-6.
+The launcher loads the latest OPD step. Pass `--model-step N` to select one, or set `MODEL_SOURCE=sft` and the corresponding SFT tag. Use a fresh OPD checkpoint when comparing against earlier runs that trained on truncated answers.
 
-The strict reward is the fraction of instructions satisfied. Use `--ifbench-reward shaped` for 0.15 credit per loose-only match. Equally compliant answers receive identical rewards. Validation always requires every instruction to pass strictly.
+Each round uses nanoVLLM to sample eight answers for each of 128 prompts across all ranks, with a 1,024-token cap. The prompt count must divide evenly across ranks. On eight GPUs each rank receives 128 completions. Minibatches of 64 give up to two AdamW updates per round at an initial learning rate of `5e-7`. Each GPU processes two sequences per forward pass. The launcher validates on 128 prompts every 20 rounds and saves every 25 rounds.
+
+The strict reward is the fraction of instructions satisfied. Use `--ifbench-reward shaped` for 0.15 credit per loose-only match. Truncated answers are scored for diagnostics only. GRPO computes advantages within each prompt using finished answers only. A group needs at least two finished answers with different scores. Empty global minibatches skip the optimizer step. Validation requires a natural stop and strict compliance with every instruction.
+
+Read `reward` as the mean IFBench score among finished answers. Track `finished_pass_rate` alongside it to see how often an answer both finished and passed out of **all** rollouts. `reward_truncated` shows the raw checker score on incomplete answers. The log also reports the fraction of groups with no training signal, the 95th percentile of completion length, and the mean fraction of repeated token four-grams. Approximate KL and clip fraction measure policy drift on the completion tokens used for training.
 
 Checkpoints go to `$NANOLLM_CACHE_DIR/chatrl_checkpoints/$SAVE_TAG`. The default tag includes a timestamp. The launcher retains three checkpoints and saves weights, tokenizer and metadata. Loading with `MODEL_SOURCE=rl` starts a new optimizer.

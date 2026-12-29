@@ -17,13 +17,64 @@ import torch.distributed as dist
 import wandb
 
 
-def policy_terms(logits, targets, advantages, old_logprobs, *, ratio_level="sequence", clip_eps=0.2):
+def group_advantages(rewards, finished):
+    """Rows are prompt groups. Only finished answers with a useful comparison train."""
+    count = finished.sum(dim=1, keepdim=True).clamp_min(1)
+    mean = (rewards * finished).sum(dim=1, keepdim=True) / count
+    centered = (rewards - mean).masked_fill(~finished, 0)
+    std = (centered.square().sum(dim=1, keepdim=True) / count).sqrt()
+    # Identical fractional scores can have a tiny nonzero variance in float32.
+    high = rewards.masked_fill(~finished, -torch.inf).amax(dim=1, keepdim=True)
+    low = rewards.masked_fill(~finished, torch.inf).amin(dim=1, keepdim=True)
+    active = finished & (count >= 2) & (high > low)
+    return (centered / (std + 1e-4)).masked_fill(~active, 0), active
+
+
+def repetition_rate(ids):
+    """Fraction of token four-grams that have appeared earlier in the answer."""
+    if len(ids) < 4:
+        return 0.0
+    unique = set(zip(ids, ids[1:], ids[2:], ids[3:]))
+    return 1 - len(unique) / (len(ids) - 3)
+
+
+def training_minibatches(active, batch_size, device, ddp):
+    """Keep rollout boundaries aligned across ranks even when one rank has no usable data."""
+    order = torch.randperm(len(active))
+    batches = [indices[active[indices]].tolist() for indices in order.split(batch_size)]
+    sizes = torch.tensor([len(batch) for batch in batches], device=device)
+    if ddp:
+        dist.all_reduce(sizes)
+    for batch, total in zip(batches, sizes.tolist()):
+        if total:
+            yield batch, total
+
+
+def sum_gradients(model):
+    """Losses already use a global denominator. Empty ranks contribute zero."""
+    params = list(model.parameters())
+    used = torch.tensor([p.grad is not None for p in params], device=params[0].device, dtype=torch.int32)
+    dist.all_reduce(used, op=dist.ReduceOp.MAX)
+    for param, present in zip(params, used.tolist()):
+        if present:
+            if param.grad is None:
+                param.grad = torch.zeros_like(param)
+            dist.all_reduce(param.grad)
+
+
+def policy_terms(logits, targets, advantages, old_logprobs, *, ratio_level="sequence", clip_eps=0.2, drift=None):
     """Clipped surrogate per completion, with entropy over sampled positions."""
     mask = targets >= 0
     lengths = mask.sum(-1).clamp_min(1)
     log_probs = logits.float().log_softmax(dim=-1)
     token_logprobs = log_probs.gather(-1, targets.clamp_min(0).unsqueeze(-1)).squeeze(-1)
     log_ratio = (token_logprobs - old_logprobs.detach()).masked_fill(~mask, 0)
+    if drift is not None:
+        # Sampled KL(rollout || current) and out-of-band ratios over completion tokens.
+        with torch.no_grad():
+            delta = log_ratio.detach()
+            clipped = (delta < math.log1p(-clip_eps)) | (delta > math.log1p(clip_eps))
+            drift += torch.stack(((delta.expm1() - delta).sum(), clipped.sum(), mask.sum()))
     if ratio_level != "token":
         log_ratio = log_ratio.sum(-1)
         if ratio_level == "sequence":
@@ -368,7 +419,7 @@ def main():
             if device.type == "cuda":
                 torch.cuda.synchronize(device)
 
-        sequences, old_logprobs, rewards, advantages = [], [], [], []
+        sequences, old_logprobs, scores = [], [], []
         sample = None
         for prompt_idx, ((example_idx, conversation), prompt) in enumerate(zip(examples, prompts)):
             start = prompt_idx * args.num_samples
@@ -388,18 +439,25 @@ def main():
                     "completion": completions[0],
                     "expected_answer": conversation.get("answer", conversation.get("instruction_id_list", "")),
                     "completion_tokens": len(group[0].output_token_ids),
+                    "finish_reason": group[0].finish_reason,
                 }
             for output in group:
                 sequences.append(torch.tensor(prompt + output.output_token_ids, device=device))
                 old_logprobs.append(output.token_logprobs)
 
-            group_rewards = torch.tensor(group_rewards, dtype=torch.float32, device=device)
-            rewards.append(group_rewards)
-            advantages.append((group_rewards - group_rewards.mean()) / (group_rewards.std(unbiased=False) + 1e-4))
+            scores.extend(group_rewards)
 
         release_rollout_cache()
-        truncated = sum(output.finish_reason == "length" for output in outputs)
-        return sequences, old_logprobs, torch.cat(rewards), torch.cat(advantages), sample, truncated
+        # Gather small per-answer records once for exact global percentiles and rates.
+        records = torch.tensor([
+            (score, out.finish_reason == "length", len(out.output_token_ids), repetition_rate(out.output_token_ids))
+            for score, out in zip(scores, outputs, strict=True)
+        ], dtype=torch.float32, device=device)
+        if ddp:
+            gathered = [torch.empty_like(records) for _ in range(ddp_world_size)]
+            dist.all_gather(gathered, records)
+            records = torch.cat(gathered)
+        return sequences, old_logprobs, records.cpu(), sample
 
     def collate_rollouts(sequences, old_logprobs, indices):
         inputs = [sequences[i][:-1] for i in indices]
@@ -431,7 +489,11 @@ def main():
                     prompt, num_samples=min(chunk_size, num_samples - offset),
                     max_tokens=args.max_new_tokens, top_k=0 if ifbench else 50, seed=42 + idx * num_samples + offset,
                 ))
-            yield [task.evaluate(conversation, decode_completion(output)) for output in outputs]
+            yield [
+                (not ifbench or output.finish_reason != "length")
+                and task.evaluate(conversation, decode_completion(output))
+                for output in outputs
+            ]
 
     # -----------------------------------------------------------------------------
     # Training loop
@@ -493,68 +555,89 @@ def main():
         log_sample = master_process and args.sample_every > 0 and (
             round_number == 1 or round_number % args.sample_every == 0
         )
-        sequences, old_logprobs, rewards, advantages, sample, truncated = collect_rollouts(
+        sequences, old_logprobs, records, sample = collect_rollouts(
             step, rank_indices, timings, log_sample=log_sample,
         )
         if ifbench:
             model.train()
         num_rollouts = len(sequences)
+        rewards, truncated_flags, lengths, repeats = records.unbind(dim=1)
+        finished = ~truncated_flags.bool()
+        eligible = finished if ifbench else torch.ones_like(finished)
+        group_adv, active = group_advantages(
+            rewards.view(-1, args.num_samples), eligible.view(-1, args.num_samples),
+        )
+        local = slice(ddp_rank * num_rollouts, (ddp_rank + 1) * num_rollouts)
+        advantages = group_adv.flatten()[local].to(device)
+        train_mask = active.flatten()[local] if ifbench else eligible[local]
         metrics = torch.zeros(2, device=device)
+        drift = torch.zeros(3, device=device)
+        updates = 0
         lrm = get_lr_multiplier(step)
         for group in optimizer.param_groups:
             group["lr"] = group["initial_lr"] * lrm
 
         for _ in range(args.update_epochs):
-            order = torch.randperm(num_rollouts).tolist()
-            for start in range(0, num_rollouts, args.minibatch_size):
-                minibatch = order[start:start + args.minibatch_size]
+            for minibatch, global_size in training_minibatches(train_mask, args.minibatch_size, device, ddp):
                 for offset in range(0, len(minibatch), args.device_batch_size):
                     indices = minibatch[offset:offset + args.device_batch_size]
                     inputs, targets, behavior_logprobs = collate_rollouts(sequences, old_logprobs, indices)
                     with measure_phase(timings, "forward", cuda=device.type == "cuda"):
                         losses, entropy = policy_terms(
                             policy_logits(inputs), targets, advantages[indices], behavior_logprobs,
-                            ratio_level=args.ratio_level, clip_eps=args.clip_eps,
+                            ratio_level=args.ratio_level, clip_eps=args.clip_eps, drift=drift,
                         )
-                        loss = losses.sum() / len(minibatch)
+                        loss = losses.sum() / global_size
                     with measure_phase(timings, "backward", cuda=device.type == "cuda"):
                         loss.backward()
                     metrics[0] += losses.detach().sum()
                     metrics[1] += entropy.sum()
 
                 if ddp:
-                    # Average before clipping so each rank clips the same gradient.
-                    for parameter in model.parameters():
-                        if parameter.grad is not None:
-                            dist.all_reduce(parameter.grad, op=dist.ReduceOp.AVG)
+                    sum_gradients(model)
                 torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
                 optimizer.step()
+                updates += 1
                 model.zero_grad(set_to_none=True)
 
         generation_stats = engine.last_generation_stats if engine is not None else {}
-        stats = torch.stack((
-            metrics[0] / args.update_epochs, metrics[1] / args.update_epochs,
-            rewards.sum(), advantages.sum(), advantages.square().sum(),
-            rewards.new_tensor(sum(lp.numel() for lp in old_logprobs)),
-            rewards.new_tensor(generation_stats.get("decode_steps", 0)),
-            rewards.new_tensor(generation_stats.get("decode_tokens", 0)),
-            rewards.new_tensor(truncated),
-        ))
+        decode = metrics.new_tensor([generation_stats.get("decode_steps", 0),
+                                     generation_stats.get("decode_tokens", 0)])
+        stats = torch.cat((metrics / args.update_epochs, drift, decode))
         if ddp:
-            dist.all_reduce(stats, op=dist.ReduceOp.SUM)
-        (loss_sum, entropy_sum, reward_sum, advantage_sum, advantage_sq_sum,
-         rollout_tokens, decode_steps, decode_tokens, truncated) = stats.tolist()
-        count = num_rollouts * ddp_world_size
-        loss = loss_sum / count
-        entropy = entropy_sum / count
-        reward = reward_sum / count
-        advantage_mean = advantage_sum / count
+            dist.all_reduce(stats)
+        loss_sum, entropy_sum, kl_sum, clipped, tokens, decode_steps, decode_tokens = stats.tolist()
+        count = len(rewards)
+        trained = int(active.sum()) if ifbench else count
+        loss = loss_sum / max(trained, 1)
+        entropy = entropy_sum / max(trained, 1)
+        approx_kl = kl_sum / max(tokens, 1)
+        clip_fraction = clipped / max(tokens, 1)
+        rollout_tokens = int(lengths.sum())
+        truncated = int(truncated_flags.sum())
+        p95 = int(lengths.kthvalue(math.ceil(0.95 * count)).values)
+        reward_finished = rewards[finished].mean().item() if finished.any() else None
+        reward_truncated = rewards[~finished].mean().item() if truncated else None
+        finished_pass = (finished & (rewards >= 1)).float().mean().item()
+        zero_groups = (~active.any(dim=1)).float().mean().item()
+        repetition = repeats.mean().item()
+        reward = reward_finished if ifbench else rewards.mean().item()
         logs = {
             "step": round_number,
             "loss": loss,
             "reward": reward,
-            "advantage_mean": advantage_mean,
-            "advantage_std": max(0.0, advantage_sq_sum / count - advantage_mean ** 2) ** 0.5,
+            "reward_finished": reward_finished,
+            "reward_truncated": reward_truncated,
+            "finished_pass_rate": finished_pass,
+            "zero_advantage_groups": zero_groups,
+            "repetition_rate": repetition,
+            "completion_length_p95": p95,
+            "train/completions": trained,
+            "train/optimizer_steps": updates,
+            "approx_kl": approx_kl,
+            "clip_fraction": clip_fraction,
+            "advantage_mean": group_adv.mean().item(),
+            "advantage_std": group_adv.std(unbiased=False).item(),
             "entropy": entropy,
             "completion_length": rollout_tokens / count,
             "lrm": lrm,
@@ -584,8 +667,14 @@ def main():
             average_decode_batch = decode_tokens / decode_steps
             logs["rollout/average_decode_batch_size"] = average_decode_batch
             timing_text += f" | avg decode batch: {average_decode_batch:.1f}"
+        reward_text = f"{reward:.4f}" if reward is not None else "n/a"
+        truncated_text = f"{reward_truncated:.4f}" if reward_truncated is not None else "n/a"
         print0(
-            f"Round {round_number}/{num_steps} | loss: {loss:.6f} | reward: {reward:.4f} | entropy: {entropy:.4f}"
+            f"Round {round_number}/{num_steps} | loss: {loss:.6f} | reward: {reward_text} | entropy: {entropy:.4f}"
+            f" | truncated score: {truncated_text} | finished pass: {finished_pass:.1%}"
+            f" | zero-adv groups: {zero_groups:.1%} | trained: {trained}/{count} | updates: {updates}"
+            f" | approx KL: {approx_kl:.5f} | clip: {clip_fraction:.1%}"
+            f" | p95: {p95} | repetition: {repetition:.1%}"
             f" | {rollout_tok_per_sec:.1f} rollout tok/s | {timing_text}"
             f" | avg completion: {rollout_tokens / count:.1f} tokens | truncated: {truncated / count:.1%}"
             f" | round: {round_seconds:.2f}s | {prompts_per_sec:.2f} prompts/s | ETA {eta}",
@@ -599,12 +688,13 @@ def main():
                     tail = budget // 2 if field == "completion" else 0
                     value = value[:budget - tail] + "…" + value[len(value) - tail:]
                 sample[field] = value
-            sample["reward"] = rewards[0].item()
+            sample["checker_score"] = rewards[0].item()
+            sample["used"] = bool(train_mask[0])
             sample["advantage"] = advantages[0].item()
             print0(
                 f"Rollout sample | round {round_number} | example {sample['example']} "
                 f"| tokens: {sample['completion_tokens']} | expected: {sample['expected_answer']!r} "
-                f"| reward: {sample['reward']:.4f} | advantage: {sample['advantage']:.4f}\n"
+                f"| stop: {sample['finish_reason']} | used: {sample['used']} | checker score: {sample['checker_score']:.4f} | advantage: {sample['advantage']:.4f}\n"
                 f"  Prompt: {sample['prompt']!r}\n"
                 f"  Completion: {sample['completion']!r}"
             )

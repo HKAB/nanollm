@@ -54,7 +54,8 @@ def test_ma_generation_prefix_and_stop():
     assert tokenizer.get_eos_token_ids() == {2}
 
 
-def test_ifbench_nanovllm_step(tmp_path, monkeypatch, capsys):
+@pytest.mark.parametrize("limit, updates", [(1, 0), (16, 1)])
+def test_ifbench_nanovllm_step(tmp_path, monkeypatch, capsys, limit, updates):
     pytest.importorskip("ifbench.instructions_registry")
     from nanollm.checkpoint_manager import load_model, save_checkpoint
     from nanollm.models.qwen import Qwen3_5ModelConfig, Qwen3_5Model
@@ -73,18 +74,22 @@ def test_ifbench_nanovllm_step(tmp_path, monkeypatch, capsys):
     save_checkpoint(tmp_path / "chatopd_checkpoints" / "tiny", 1, model.state_dict(), None,
                     {"model_config": asdict(config)}, tokenizer=tiny_tokenizer())
     for split in ("train", "val"):
-        write_split(tmp_path, split, ["detectable_format:json_format"])
+        write_split(tmp_path, split, ["punctuation:no_comma"])
     monkeypatch.setattr(sys, "argv", [
         "grpo", "--task", "ifbench", "--dataset-root", str(tmp_path), "--device-type", "cpu",
         "--model-source", "opd", "--model-tag", "tiny", "--save-tag", "smoke",
-        "--rollout-prompts", "1", "--num-samples", "16", "--max-new-tokens", "1",
+        "--rollout-prompts", "1", "--num-samples", "16", "--max-new-tokens", str(limit),
         "--device-batch-size", "2", "--eval-every", "1", "--lr", "1e-4",
     ])
     chat_rl_grpo.main()
     summary = next(line for line in capsys.readouterr().out.splitlines() if line.startswith("Round 1/"))
-    assert "avg completion: 1.0 tokens | truncated:" in summary
+    assert "truncated:" in summary and f"updates: {updates}" in summary
+    if limit == 1:
+        # One-token answers either run out of room or immediately emit a stop.
+        assert "finished pass: 0.0%" in summary and "trained: 0/16" in summary
+        assert "truncated score: 0.0000" not in summary
     assert "prompts/s | ETA 0:00:00" in summary
     updated, _, meta = load_model("rl", torch.device("cpu"), phase="eval", model_tag="smoke")
     assert meta["step"] == 1 and meta["user_config"]["ratio_level"] == "token"
     assert torch.isfinite(updated.lm_head.weight).all()
-    assert not torch.equal(updated.lm_head.weight, model.lm_head.weight)
+    assert torch.equal(updated.lm_head.weight, model.lm_head.weight) == (updates == 0)

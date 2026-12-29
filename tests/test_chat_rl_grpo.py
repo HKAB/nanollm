@@ -135,3 +135,58 @@ def test_qwen3_pretrained_smoke():
     optimizer.step()
     assert not torch.equal(before, model.lm_head.weight)
     print(f'Qwen3 CPU: entropy={entropy.tolist()}, head_grad_norm={model.lm_head.weight.grad.norm().item():.6f}')
+
+
+def test_finished_only_advantages():
+    from scripts.chat_rl_grpo import group_advantages
+
+    scores = torch.tensor([[0., 1., 1., 1.], [1., 0., 0., 0.], [1., 1., 0., 0.], [0.] * 4])
+    finished = torch.tensor([[True, True, False, False], [True, False, False, False],
+                             [True, True, False, False], [False] * 4])
+    adv, active = group_advantages(scores, finished)
+    assert active.nonzero().tolist() == [[0, 0], [0, 1]]
+    torch.testing.assert_close(adv[0, :2], torch.tensor([-0.5, 0.5]) / 0.5001)
+    assert not adv[~active].any()
+    scores[~finished] = 0
+    torch.testing.assert_close(group_advantages(scores, finished)[0], adv)
+
+
+def test_drift_and_repetition_diagnostics():
+    from scripts.chat_rl_grpo import repetition_rate
+
+    logits = torch.zeros(1, 3, 2)
+    targets = torch.tensor([[-1, 1, 0]])
+    old = sampled_logprobs(logits, targets) - torch.tensor([[9., 2., 1.]]).log()
+    drift = torch.zeros(3)
+    policy_terms(logits, targets, torch.ones(1), old, ratio_level="token", drift=drift)
+    torch.testing.assert_close(drift, torch.tensor([1 - 0.69314718, 1., 2.]))
+    assert repetition_rate([1, 2, 3]) == 0
+    assert repetition_rate([1, 1, 1, 1, 1]) == 0.5
+
+
+def _masked_worker(rank, path):
+    import torch.distributed as dist
+    from scripts.chat_rl_grpo import sum_gradients, training_minibatches
+
+    dist.init_process_group("gloo", init_method="file://" + path, rank=rank, world_size=2)
+    try:
+        model = torch.nn.Linear(1, 1, bias=False)
+        for counts in [(0, 2), (1, 2), (0, 0)]:
+            active = torch.arange(2) < counts[rank]
+            batches = list(training_minibatches(active, 2, "cpu", True))
+            if not sum(counts):
+                assert not batches
+                continue
+            (indices, total), = batches
+            assert total == sum(counts)
+            if indices:
+                (model.weight.sum() * (rank + 1) * len(indices) / total).backward()
+            sum_gradients(model)
+            assert model.weight.grad.item() == pytest.approx((counts[0] + 2 * counts[1]) / total)
+            model.zero_grad(set_to_none=True)
+    finally:
+        dist.destroy_process_group()
+
+
+def test_masked_distributed_update(tmp_path):
+    torch.multiprocessing.spawn(_masked_worker, args=(str(tmp_path / "store"),), nprocs=2)
