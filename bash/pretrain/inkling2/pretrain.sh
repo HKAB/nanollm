@@ -41,6 +41,7 @@ cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../../.."
 
 export WANDB_MODE="${WANDB_MODE:-offline}"
 export PYTORCH_ALLOC_CONF=expandable_segments:True
+export NANOLLM_CACHE_DIR=/mnt/data/users/truongnp5/uv_env/nanoqwen35/.cache/nanollm
 
 # Defaults match the measured compiled run on 8× H100 80 GB.
 printf 'Inkling launch: %s ranks, %s tokens/update, %s updates\n' \
@@ -60,7 +61,7 @@ exec torchrun \
     --num-iterations "$NUM_ITERATIONS" \
     --device-batch-size "$DEVICE_BATCH_SIZE" \
     --total-batch-size "$total_batch_size" \
-    --embedding-lr 5e-5 \
+    --embedding-lr 1e-5 \
     --unembedding-lr 5e-5 \
     --matrix-lr 5e-5 \
     --scalar-lr 5e-5 \

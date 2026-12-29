@@ -19,6 +19,7 @@ import os
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import argparse
+from datetime import timedelta
 import gc
 import os
 
@@ -50,13 +51,15 @@ from nanollm.common import (
     compute_init,
     get_base_dir,
     get_peak_flops,
-    is_ddp_initialized,
     print0,
 )
 from nanollm.dataloader import sft_loader, sft_pretokenized_loader
 from nanovllm import EngineConfig, LLMEngine, SamplingParams
 from nanollm.flash_attention import HAS_FA3
 from nanollm.loss_eval import evaluate_loss
+from nanollm.sft_core import evaluate_direct, prepare_core
+from nanollm.sft_training import backward_update, benchmark, finish_update, update_batches
+from nanollm.sft_benchmark import benchmark_packed, check_projection
 from nanollm.cuda_memory import reclaim_cuda_cache
 from scripts.chat_eval import run_chat_eval
 from tasks.sft.registry import CHAT_TASKS, CHAT_TASKS_BY_NAME
@@ -73,12 +76,12 @@ parser.add_argument("--model-tag", type=str, default=None, help="model tag to lo
 parser.add_argument("--model-step", type=int, default=None, help="model step to load from")
 parser.add_argument("--load-optimizer", type=int, default=1, help="warm-start optimizer from pretrained checkpoint (0=no, 1=yes)")
 # Dataset
-parser.add_argument("--dataset-root", type=str, required=True, help="root folder whose subdirectories are domains; each domain contains parquet files with a 'messages' column")
+parser.add_argument("--dataset-root", type=str, help="root folder whose subdirectories are domains; each domain contains parquet files with a 'messages' column")
 parser.add_argument("--buffer-size", type=int, default=128, help="per-domain conversation buffer size for best-fit packing")
 parser.add_argument("--mask-history", action="store_true", help="only supervise the last assistant turn (RL-style); default: supervise all assistant turns (SFT-style)")
 parser.add_argument("--pretokenized", action="store_true", help="dataset-root is an offline neat-packed SFT dataset (scripts/pretokenize.py --mode sft); uses block-diagonal attention")
 # Training horizon
-parser.add_argument("--num-iterations", type=int, required=True, help="number of optimisation steps")
+parser.add_argument("--num-iterations", type=int, default=0, help="number of optimisation steps")
 # Batch sizes
 parser.add_argument("--max-seq-len", type=int, default=None, help="max context length (default: inherit from pretrain checkpoint)")
 parser.add_argument("--device-batch-size", type=int, default=None, help="per-device batch size (default: inherit from pretrain checkpoint)")
@@ -91,7 +94,18 @@ parser.add_argument("--init-lr-frac", type=float, default=0.8, help="initial LR 
 parser.add_argument("--warmup-ratio", type=float, default=0.0, help="fraction of iterations for LR warmup")
 parser.add_argument("--warmdown-ratio", type=float, default=0.5, help="fraction of iterations for LR warmdown")
 parser.add_argument("--final-lr-frac", type=float, default=0.0, help="final LR as fraction of initial LR")
+parser.add_argument("--scalar-lr", type=float, default=None, help="Override scalar LR for Qwen-Ma")
+parser.add_argument("--gradient-checkpointing", action="store_true")
+parser.add_argument("--gradient-checkpointing-interval", type=int, default=1)
+parser.add_argument("--linear-cross-entropy-backend", choices=("auto", "liger", "torch"), default="auto")
+parser.add_argument("--assistant-only-lm-head", action="store_true", help="Project only unmasked SFT targets with Liger")
+parser.add_argument("--benchmark-packed", action="store_true", help="Time actual packed data instead of synthetic blocks")
+parser.add_argument("--check-projection", action="store_true", help="Check dense vs assistant-only Liger on an identical packed batch before benchmarking")
+parser.add_argument("--benchmark-steps", type=int, default=0, help="Synthetic timed updates per shape, then exit without saving")
 # Evaluation
+parser.add_argument("--direct-core-every", type=int, default=-1, help="Direct exact match at step 0, every N updates and final")
+parser.add_argument("--direct-core-max-per-task", type=int, default=1000, help="-1 uses all test rows")
+parser.add_argument("--direct-core-batch-size", type=int, default=32)
 parser.add_argument("--eval-every", type=int, default=200, help="evaluate val loss every N steps (-1 = disable)")
 parser.add_argument("--eval-tokens", type=int, default=40*524288, help="tokens to use for val loss evaluation")
 parser.add_argument("--chatcore-every", type=int, default=-1, help="evaluate ChatCORE metric every N steps (-1 = disable)")
@@ -128,7 +142,14 @@ parser.add_argument(
 parser.add_argument("--no-compile", action="store_true", help="disable torch.compile")
 add_checkpoint_retention_arg(parser)
 args = parser.parse_args()
-assert args.num_iterations > 0, "--num-iterations must be > 0"
+if args.benchmark_steps < 0 or (not args.benchmark_steps and (args.num_iterations <= 0 or not args.dataset_root)):
+    parser.error("Specify --dataset-root and positive --num-iterations, or --benchmark-steps N")
+if (args.benchmark_packed or args.check_projection) and not (args.benchmark_steps and args.dataset_root and args.pretokenized):
+    parser.error("Packed benchmarks and parity checks require --benchmark-steps, --pretokenized and --dataset-root")
+if args.gradient_checkpointing_interval < 1 or (args.gradient_checkpointing_interval != 1 and not args.gradient_checkpointing):
+    parser.error("Use a positive interval with --gradient-checkpointing")
+if args.direct_core_batch_size < 1 or args.direct_core_max_per_task == 0:
+    parser.error("Invalid direct evaluation sample or batch size")
 assert args.chatcore_batch_size > 0, "--chatcore-batch-size must be > 0"
 assert args.sample_max_tokens > 0, "--sample-max-tokens must be > 0"
 assert args.inference_kv_cache_gib > 0, "--inference-kv-cache-gib must be > 0"
@@ -179,6 +200,21 @@ for name, fallback, source in [
     else:
         print0(f"Using {name}={arg_val}")
 
+if args.gradient_checkpointing:
+    model.enable_gradient_checkpointing()
+    if args.gradient_checkpointing_interval != 1:
+        model.set_gradient_checkpointing_interval(args.gradient_checkpointing_interval)
+    print0(f"Gradient checkpointing interval: {args.gradient_checkpointing_interval}")
+if hasattr(model, "set_linear_cross_entropy_backend"):
+    model.set_linear_cross_entropy_backend(args.linear_cross_entropy_backend,
+                                           softcap=getattr(model, "logit_softcap", 0.0))
+elif args.linear_cross_entropy_backend == "liger":
+    raise ValueError("Model has no Liger support")
+if args.assistant_only_lm_head or args.check_projection:
+    if getattr(model, "linear_cross_entropy_backend", None) != "liger" or not hasattr(model, "assistant_only_lm_head"):
+        raise ValueError("Assistant-only projection requires Qwen with the Liger backend")
+    model.assistant_only_lm_head = args.assistant_only_lm_head
+print0(f"Assistant-only LM head: {args.assistant_only_lm_head}")
 orig_model = model
 if args.pretokenized and not args.no_compile:
     print0("!" * 80)
@@ -209,6 +245,7 @@ optimizer = model.setup_optimizer(
     embedding_lr=args.embedding_lr,
     matrix_lr=args.matrix_lr,
     weight_decay=0.0,
+    **({"scalar_lr": args.scalar_lr} if args.scalar_lr is not None else {}),
 )
 
 base_dir = get_base_dir()
@@ -258,8 +295,26 @@ def get_muon_momentum(step):
     return (1 - frac) * 0.85 + frac * 0.95
 
 # -----------------------------------------------------------------------------
+# Direct evaluation reuses the pretraining test rows and seed without few-shot prompts.
+direct_tasks = None
+last_direct = None
+if args.direct_core_every > 0:
+    os.environ.setdefault("NANOLLM_CORE_DATASET", "HKAB/nanollm-core")
+    direct_tasks = prepare_core(tokenizer, args.direct_core_max_per_task, args.max_seq_len)
+
+
+def run_direct(step):
+    metrics = evaluate_direct(orig_model, tokenizer, direct_tasks, device,
+                              args.direct_core_batch_size, args.max_seq_len)
+    print0(f"Step {step:05d} | Direct CORE EM: {metrics}")
+    wandb_run.log({"step": step, **{f"direct_core/{k}": v for k, v in metrics.items()}})
+    return metrics
+
+
 # Dataloaders
-if args.pretokenized:
+if args.benchmark_steps and not args.dataset_root:
+    train_loader = None
+elif args.pretokenized:
     print0("Loading SFT dataloader — mode: pretokenized (offline neat-packed, block-diagonal)")
     train_loader = sft_pretokenized_loader(
         args.device_batch_size, args.max_seq_len, split="train",
@@ -285,15 +340,6 @@ else:
 
 # -----------------------------------------------------------------------------
 # Training loop
-def unpack_batch(batch):
-    """sft_loader yields (x, y); sft_pretokenized_loader yields (x, y, cu_seqlens, position_ids)."""
-    if len(batch) == 4:
-        return batch
-    x, y = batch
-    return x, y, None, None
-
-
-x, y, cu_seqlens, position_ids = unpack_batch(next(train_loader))
 min_val_loss    = float("inf")
 last_val_loss   = None
 smooth_loss     = 0.0
@@ -313,6 +359,32 @@ def run_validation(steps):
         return evaluate_loss(model, build_val_loader(), steps)
     finally:
         model.train()
+
+
+if args.benchmark_steps:
+    if direct_tasks:
+        run_direct(0)
+    if args.check_projection:
+        check_projection(orig_model, update_batches(train_loader, 1), print0)
+        # Restart so all configurations time the same stream of packed rows.
+        train_loader = sft_pretokenized_loader(args.device_batch_size, args.max_seq_len, split="train",
+                                                dataset_root=args.dataset_root, device=device)
+    if args.benchmark_packed:
+        benchmark_packed(orig_model, optimizer, scaler, args, grad_accum_steps, device, train_loader, print0)
+    elif train_loader is not None:
+        print0(f"Preview validation bits/token: {run_validation(1):.4f}")
+        batches = update_batches(train_loader, grad_accum_steps)
+        preview_loss, count = backward_update(model, batches, scaler)
+        if not torch.isfinite(preview_loss):
+            raise RuntimeError("Nonfinite preview loss")
+        print0(f"Preview training loss: {preview_loss.item():.4f}, supervised tokens: {count:,}")
+        model.zero_grad(set_to_none=True)
+        del batches
+    if not args.benchmark_packed:
+        benchmark(orig_model, optimizer, scaler, args, grad_accum_steps, device, print0)
+    wandb_run.finish()
+    compute_cleanup()
+    sys.exit(0)
 
 
 def build_chatcore_engine():
@@ -390,7 +462,7 @@ while True:
         last_step = bool(last_step_tensor.item())
 
     # Validation loss
-    if last_step or (args.eval_every > 0 and step % args.eval_every == 0):
+    if args.eval_every > 0 and (last_step or step % args.eval_every == 0):
         val_loss = run_validation(eval_steps)
         last_val_loss = val_loss
         print0(f"Step {step:05d} | val loss: {val_loss:.4f}")
@@ -403,6 +475,9 @@ while True:
             "system/gpu_memory_peak_gib": get_max_memory() / (1024**3),
             "total_training_time": total_train_time,
         })
+
+    if direct_tasks and (last_step or step % args.direct_core_every == 0):
+        last_direct = run_direct(step)
 
     # Save at the end and optionally at a periodic cadence. All ranks
     # participate because optimizer state is sharded by rank.
@@ -418,6 +493,7 @@ while True:
             {
                 "step": step,
                 "val_loss": last_val_loss,
+                "direct_core": last_direct,
                 "model_config": model_config_kwargs,
                 "user_config": user_config,
                 "device_batch_size": args.device_batch_size,
@@ -519,16 +595,12 @@ while True:
     # -------------------------------------------------------------------------
     # Single training step
     synchronize()
+    if step == 0:
+        updates_started = time.monotonic()
     t0 = time.time()
-    for micro_step in range(grad_accum_steps):
-        loss = model(x, y, cu_seqlens=cu_seqlens, position_ids=position_ids)
-        train_loss = loss.detach()
-        loss = loss / grad_accum_steps
-        if scaler is not None:
-            scaler.scale(loss).backward()
-        else:
-            loss.backward()
-        x, y, cu_seqlens, position_ids = unpack_batch(next(train_loader))
+    batches = update_batches(train_loader, grad_accum_steps)
+    train_loss, supervised_tokens = backward_update(model, batches, scaler)
+    del batches
 
     lrm            = get_lr_multiplier(step)
     muon_momentum  = get_muon_momentum(step)
@@ -536,18 +608,7 @@ while True:
         group["lr"] = group["initial_lr"] * lrm
         if group["kind"] == "muon":
             group["momentum"] = muon_momentum
-    if scaler is not None:
-        scaler.unscale_(optimizer)
-        torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
-        if is_ddp_initialized():
-            for v in scaler._found_inf_per_device(optimizer).values():
-                dist.all_reduce(v, op=dist.ReduceOp.MAX)
-        scaler.step(optimizer)
-        scaler.update()
-    else:
-        torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
-        optimizer.step()
-    model.zero_grad(set_to_none=True)
+    finish_update(model, optimizer, scaler)
 
     synchronize()
     t1 = time.time()
@@ -565,14 +626,19 @@ while True:
         total_train_time += dt
     current_memory_gib = get_current_memory() / (1024**3)
     peak_memory_gib = get_max_memory() / (1024**3)
-    print0(f"step {step:05d}/{args.num_iterations} ({pct_done:.1f}%) | loss: {debiased:.6f} | lrm: {lrm:.3f} | dt: {dt*1000:.1f}ms | tok/s: {tok_per_sec:,} | mfu: {mfu:.1f}% | memory: {current_memory_gib:.2f}/{peak_memory_gib:.2f} GiB | time: {total_train_time/60:.1f}m")
+    wall_elapsed = time.monotonic() - updates_started
+    eta_seconds = wall_elapsed / step * (args.num_iterations - step)
+    print0(f"step {step:05d}/{args.num_iterations} ({pct_done:.1f}%) | loss: {debiased:.6f} | lrm: {lrm:.3f} | dt: {dt*1000:.1f}ms | tok/s: {tok_per_sec:,} | mfu: {mfu:.1f}% | memory: {current_memory_gib:.2f}/{peak_memory_gib:.2f} GiB | elapsed {timedelta(seconds=int(wall_elapsed))} | ETA {timedelta(seconds=round(eta_seconds))}", flush=True)
     if step % 10 == 0:
         wandb_run.log({
             "step": step,
             "train/loss": debiased,
             "train/lrm": lrm,
             "train/dt": dt,
+            "train/eta_seconds": eta_seconds,
             "train/tok_per_sec": tok_per_sec,
+            "train/supervised_tokens": supervised_tokens,
+            "train/supervised_tok_per_sec": supervised_tokens / dt,
             "train/mfu": mfu,
             "system/gpu_memory_allocated_gib": current_memory_gib,
             "system/gpu_memory_peak_gib": peak_memory_gib,
@@ -599,6 +665,7 @@ get_report().log(section="SFT", data=[
     {
         "min_val_loss": min_val_loss,
         "final_val_loss": last_val_loss,
+        "Direct CORE": last_direct,
         "ChatCORE": last_chatcore,
         "ChatCORE task metrics": last_chatcore_metrics,
         "GPU memory allocated GiB": get_current_memory() / (1024**3),

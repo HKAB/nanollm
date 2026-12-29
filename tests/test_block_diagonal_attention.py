@@ -75,7 +75,9 @@ class TestVarlenSDPAFallback:
 
         monkeypatch.setattr(fa, "_fa3", FakeFA3())
         monkeypatch.setattr(fa, "USE_FA3", True)
-        q = k = v = torch.randn(3, 1, 4)
+        # Simulate CUDA dispatch as well as the FA3 kernel on CPU test hosts.
+        from types import SimpleNamespace
+        q = k = v = SimpleNamespace(is_cuda=True, device=torch.device("cpu"))
         cu = torch.tensor([0, 2, 3], dtype=torch.int64)
         out = flash_attn_varlen_func(q, k, v, cu, max_seqlen=2)
 

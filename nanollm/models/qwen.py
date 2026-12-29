@@ -658,6 +658,7 @@ class Qwen3_5Model(nn.Module):
         self.use_gradient_checkpointing = False
         self.gradient_checkpointing_interval = 1
         self.logit_softcap = 0.0  # set via model.logit_softcap = N after load
+        self.assistant_only_lm_head = False
         self.linear_cross_entropy_backend = "torch"
         self.liger_linear_cross_entropy = None
         self.trace_fused_loss = False
@@ -1029,7 +1030,26 @@ class Qwen3_5Model(nn.Module):
     def _fused_linear_cross_entropy(self, head_weight, hidden_states, targets, reduction):
         # Liger reads the valid-token count with Tensor.item() inside its fused op.
         with torch.cuda.nvtx.range("model/liger_loss") if self.trace_fused_loss else nullcontext():
-            return self.liger_linear_cross_entropy[reduction](head_weight, hidden_states, targets)
+            loss_fn = self.liger_linear_cross_entropy[reduction]
+            if not self.assistant_only_lm_head:
+                return loss_fn(head_weight, hidden_states, targets)
+
+            # Targets have already been shifted. Keep full attention and gather
+            # only at the output layer. Autograd scatters gradients back to x.
+            positions = (targets != -1).nonzero(as_tuple=True)[0]
+            if positions.numel() == targets.numel():
+                return loss_fn(head_weight, hidden_states, targets)
+            if positions.numel() == 0:
+                # Keep both gradients connected for ranks with no local labels.
+                if reduction == "mean":
+                    return loss_fn(head_weight, hidden_states, targets)
+                zero = hidden_states[:0].float().sum() + head_weight[:0].float().sum()
+                return zero.expand_as(targets) if reduction == "none" else zero
+            loss = loss_fn(head_weight, hidden_states.index_select(0, positions),
+                           targets.index_select(0, positions))
+            if reduction == "none":
+                return loss.new_zeros(targets.shape).index_copy(0, positions, loss)
+            return loss
 
     def profiling_modules(self):
         yield self.transformer.wte, "model/embedding"

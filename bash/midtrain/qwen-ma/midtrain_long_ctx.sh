@@ -73,7 +73,7 @@ cmd=(torchrun --standalone --nproc-per-node=8 -m scripts.base_train --
     --wandb-project nanollm --wandb-tags "qwen-ma,2B,long-context,32k,8xh100"
     --pretrained-model-path "${values[3]}" --gemma-tokenizer-path "${values[4]}"
     --dataset-root "$root" --num-iterations "$end"
-    --max-seq-len 32768 --device-batch-size 1 --total-batch-size 1048576
+    --max-seq-len 32768 --device-batch-size 4 --total-batch-size 1048576
     --embedding-lr 1e-5 --unembedding-lr 3e-5 --matrix-lr 3e-5 --scalar-lr 3e-5
     --warmup-steps 0 --warmdown-ratio "${values[2]}" --final-lr-frac 0.05
     --optimizer muon --weight-decay 0.1 --linear-cross-entropy-backend liger

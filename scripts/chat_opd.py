@@ -1,4 +1,4 @@
-"""On-policy distillation with sampled or exact reverse KL."""
+"""On-policy distillation with local reverse KL or remote Gemma vLLM scores."""
 
 import argparse
 import json
@@ -30,6 +30,13 @@ from nanollm.common import (
     get_dist_info,
     get_peak_flops,
     print0,
+)
+from nanollm.opd_vllm import (
+    TurnStops,
+    VLLMTeacher,
+    sparse_jsd,
+    student_prompt,
+    teacher_prompt,
 )
 from nanollm.reverse_kl import linear_reverse_kl, resolve_reverse_kl_backend
 from nanovllm import EngineConfig, LLMEngine, OutputSpec, SamplingParams
@@ -206,39 +213,76 @@ def train(args, ddp, rank, world_size, device):
         dataset = load_dataset(file_format, data_files=args.prompt_file, split="train")
     else:
         dataset = load_dataset(args.dataset, split=args.dataset_split)
-    dataset = dataset.select_columns(["prompt"]).shuffle(seed=args.seed)
-    rounds_per_epoch = len(dataset) // args.rollout_prompts
-    if rounds_per_epoch == 0:
-        raise ValueError("The dataset must contain at least --rollout-prompts rows")
-    num_steps = min(args.max_steps, rounds_per_epoch * args.num_epochs)
-    prompts_per_rank = args.rollout_prompts // world_size
-
+    dataset = dataset.select_columns([args.prompt_column]).shuffle(seed=args.seed)
+    remote = bool(args.teacher_vllm_url)
     student, tokenizer, meta = load_native_model(*model_args(args), device, **args.model_kwargs)
     student.float()
-    teacher, teacher_tokenizer = load_teacher(args, device)
-    teacher.eval().requires_grad_(False)
-    if tokenizer.tokenizer.get_vocab() != teacher_tokenizer.get_vocab():
-        raise ValueError("OPD requires identical student and teacher token-to-ID mappings")
-
-    teacher_config = teacher.config
-    if args.teacher_hf_backend == "transformers":
-        teacher_config = teacher_config.get_text_config()
-    if teacher_config.vocab_size < student.config.vocab_size:
-        raise ValueError("The teacher must score every token ID the student can sample")
+    if args.gradient_checkpointing:
+        student.enable_gradient_checkpointing()
     exact = args.objective == "exact-reverse-kl"
-    if exact:
-        kl_backend = resolve_reverse_kl_backend(args.reverse_kl_backend, device)
-        teacher_head, teacher_softcap = exact_teacher_head(teacher, args.teacher_hf_backend)
-    max_seq_len = min(
-        args.max_seq_len,
-        student.config.context_length,
-        getattr(teacher_config, "context_length", None)
-        or getattr(teacher_config, "max_position_embeddings", None)
-        or args.max_seq_len,
-    )
+    jsd = args.objective == "sparse-jsd"
+    sampled_mode = args.objective == "sampled"
+    max_seq_len = min(args.max_seq_len, student.config.context_length)
+    if remote:
+        from transformers import AutoTokenizer
+
+        teacher_tokenizer = AutoTokenizer.from_pretrained(args.teacher_tokenizer, local_files_only=True)
+        if tokenizer.tokenizer.get_vocab() != teacher_tokenizer.get_vocab():
+            raise ValueError("Gemma OPD requires identical student and teacher token IDs")
+        if len(teacher_tokenizer) != student.config.vocab_size:
+            raise ValueError("Student head and Gemma vocabulary sizes differ")
+        teacher = VLLMTeacher(args.teacher_vllm_url, args.teacher_served_model,
+                              student.config.vocab_size, args.teacher_timeout, args.teacher_retries)
+        if rank == 0:
+            print0(f"Checking vLLM model {args.teacher_served_model} and teacher scores", flush=True)
+            teacher.verify(teacher_tokenizer)
+        if ddp:
+            dist.barrier()
+    else:
+        teacher, teacher_tokenizer = load_teacher(args, device)
+        teacher.eval().requires_grad_(False)
+        if tokenizer.tokenizer.get_vocab() != teacher_tokenizer.get_vocab():
+            raise ValueError("OPD requires identical student and teacher token-to-ID mappings")
+
+        teacher_config = teacher.config
+        if args.teacher_hf_backend == "transformers":
+            teacher_config = teacher_config.get_text_config()
+        if teacher_config.vocab_size < student.config.vocab_size:
+            raise ValueError("The teacher must score every token ID the student can sample")
+        if exact:
+            kl_backend = resolve_reverse_kl_backend(args.reverse_kl_backend, device)
+            teacher_head, teacher_softcap = exact_teacher_head(teacher, args.teacher_hf_backend)
+        max_seq_len = min(max_seq_len, getattr(teacher_config, "context_length", None)
+                           or getattr(teacher_config, "max_position_embeddings", None) or args.max_seq_len)
     if args.max_new_tokens >= max_seq_len:
         raise ValueError("--max-new-tokens must leave room for the prompt in both models")
 
+    if remote:
+        # Skip oversized prompts deterministically on every rank, without truncating instructions.
+        max_prompt = max_seq_len - args.max_new_tokens
+
+        def fits(row):
+            text = row[args.prompt_column]
+            return ((isinstance(text, list) or isinstance(text, str) and bool(text.strip()))
+                    and len(student_prompt(tokenizer, text)) <= max_prompt
+                    and len(teacher_prompt(teacher_tokenizer, text)) + 1 <= max_prompt)
+
+        # Filter only the prompt pool needed for the requested run.
+        needed = args.max_steps * args.rollout_prompts
+        selected = []
+        scanned = 0
+        for scanned, row in enumerate(dataset, start=1):
+            if fits(row):
+                selected.append(scanned - 1)
+                if len(selected) >= needed:
+                    break
+        print0(f"Selected {len(selected)} eligible prompts from {scanned} scanned rows", flush=True)
+        dataset = dataset.select(selected)
+    rounds_per_epoch = len(dataset) // args.rollout_prompts
+    if rounds_per_epoch == 0:
+        raise ValueError("Not enough usable rows for --rollout-prompts")
+    num_steps = min(args.max_steps, rounds_per_epoch * args.num_epochs)
+    prompts_per_rank = args.rollout_prompts // world_size
     pad_id = tokenizer.get_pad_token_id()
     concurrency = min(args.rollout_batch_size, prompts_per_rank * args.num_samples)
     block_size = EngineConfig.block_size
@@ -255,12 +299,13 @@ def train(args, ddp, rank, world_size, device):
         run_config = {key: value for key, value in vars(args).items() if not key.endswith("model_kwargs")}
         wandb_run = wandb.init(project="nanollm-opd", name=args.run, config=run_config)
 
+    backend = "vllm" if remote else args.teacher_hf_backend
     print0(f"Student native ({type(student).__name__}, nanoVLLM rollout) | "
-           f"teacher {args.teacher_hf_backend} ({type(teacher).__name__})", flush=True)
+           f"teacher {backend} ({type(teacher).__name__}) | {args.objective}", flush=True)
     print0(f"{num_steps} OPD steps | {args.rollout_prompts * args.num_samples} completions per step", flush=True)
     if exact:
         print0(f"Exact full-vocabulary reverse KL | {kl_backend} backend", flush=True)
-    engine = LLMEngine(student, tokenizer, engine_config)
+    engine = LLMEngine(student, TurnStops(tokenizer) if remote else tokenizer, engine_config)
     log_cuda = rank == 0 and device.type == "cuda"
     gpu_peak_flops = get_peak_flops(torch.cuda.get_device_name(device)) if log_cuda else math.inf
     estimate_flops = getattr(student, "estimate_flops", None) if math.isfinite(gpu_peak_flops) else None
@@ -270,49 +315,86 @@ def train(args, ddp, rank, world_size, device):
         timings = defaultdict(list) if rank == 0 else None
         with measure_phase(timings, "rollout", device, wall_clock=True):
             start = ((step - 1) % rounds_per_epoch) * args.rollout_prompts + rank * prompts_per_rank
-            prompt_texts = dataset[start:start + prompts_per_rank]["prompt"]
-            prompts = [render_prompt(tokenizer, prompt, args.prompt_format, max_seq_len) for prompt in prompt_texts]
+            prompt_texts = dataset[start:start + prompts_per_rank][args.prompt_column]
+            if remote:
+                prompts = [student_prompt(tokenizer, prompt) for prompt in prompt_texts]
+                contexts = [teacher_prompt(teacher_tokenizer, text) for text in prompt_texts]
+            else:
+                prompts = [render_prompt(tokenizer, prompt, args.prompt_format, max_seq_len) for prompt in prompt_texts]
+            student.eval()
             # Synchronous inference uses the current weights. Free KV state before backpropagation.
             with torch.no_grad():
                 outputs = engine.generate(
                     prompts,
                     sampling=SamplingParams(
                         max_tokens=args.max_new_tokens, num_samples=args.num_samples,
+                        temperature=args.temperature, top_k=args.top_k,
                         seed=args.seed + ((step - 1) * world_size + rank) * prompts_per_rank * args.num_samples,
                     ),
-                    output=OutputSpec(logprobs=not exact),
+                    output=OutputSpec(logprobs=sampled_mode),
                 )
             engine.release_cache()
 
-        token_count = torch.tensor(sum(len(out.output_token_ids) for out in outputs), device=device)
+        if remote:
+            student.train()
+            with measure_phase(timings, "teacher", device, wall_clock=True):
+                # nanoVLLM orders outputs prompt-major, then sample-major.
+                pairs = []
+                for i, output in enumerate(outputs):
+                    idx = i // args.num_samples
+                    if output.prompt_token_ids != prompts[idx]:
+                        raise RuntimeError("Rollout prompt order changed")
+                    answer = output.output_token_ids
+                    pairs.append((contexts[idx], answer))
+                teacher_scores = teacher.score(pairs, args.teacher_batch_size)
+        count = sum(len(out.output_token_ids) for out in outputs)
+        token_count = torch.tensor(count, device=device)
         if ddp:
             dist.all_reduce(token_count)
-        totals = torch.zeros(1 if exact else 3, device=device)
+        totals = torch.zeros(1 if exact else 2 if jsd else 3, device=device)
         student_flops = 0
         for offset in range(0, len(outputs), args.device_batch_size):
             inputs, targets, sampled = collate_rollouts(outputs[offset:offset + args.device_batch_size], pad_id, device)
             if estimate_flops is not None:
                 student_flops += estimate_flops(*inputs.shape)
             mask = targets >= 0
-            if exact:
+            if exact or remote:
                 positions = mask.flatten().nonzero(as_tuple=True)[0]
-            else:
+            if sampled_mode:
                 sampled = sampled[mask]
-            with measure_phase(timings, "teacher", device), torch.no_grad():
-                if exact:
-                    hidden = exact_teacher_hidden(teacher, args.teacher_hf_backend, inputs)
-                    teacher_hidden = hidden.flatten(0, 1).index_select(0, positions)
-                    del hidden
-                else:
-                    if args.teacher_hf_backend == "transformers":
-                        logits = teacher(input_ids=inputs, use_cache=False).logits
+            if remote:
+                labels = [score for seq in teacher_scores[offset:offset + args.device_batch_size] for score in seq]
+                scores = torch.tensor(labels, dtype=torch.float32, device=device)
+                if scores.shape != (positions.numel(), 3):
+                    raise ValueError("Teacher labels and student target count differ")
+                if sampled_mode:
+                    advantages = scores[:, 2] - sampled
+            else:
+                with measure_phase(timings, "teacher", device), torch.no_grad():
+                    if exact:
+                        hidden = exact_teacher_hidden(teacher, args.teacher_hf_backend, inputs)
+                        teacher_hidden = hidden.flatten(0, 1).index_select(0, positions)
+                        del hidden
                     else:
-                        logits = teacher(inputs)
-                    advantages = completion_logprobs(logits, targets, mask) - sampled
-                    del logits
+                        if args.teacher_hf_backend == "transformers":
+                            logits = teacher(input_ids=inputs, use_cache=False).logits
+                        else:
+                            logits = teacher(inputs)
+                        advantages = completion_logprobs(logits, targets, mask) - sampled
+                        del logits
 
             with measure_phase(timings, "student_forward", device):
-                if exact:
+                if remote:
+                    hidden = student(inputs, hidden_states_only=True)
+                    logits = student.project_logits(hidden.flatten(0, 1).index_select(0, positions))
+                    ids = targets.flatten().index_select(0, positions)
+                    if jsd:
+                        losses = sparse_jsd(logits, ids, scores)
+                    else:
+                        current = logits.float().log_softmax(-1).gather(1, ids[:, None]).squeeze(1)
+                        losses, ratios = importance_sampling(current, sampled, advantages)
+                    del hidden, logits
+                elif exact:
                     hidden = student(inputs, hidden_states_only=True)
                     student_hidden = hidden.flatten(0, 1).index_select(0, positions)
                     del hidden
@@ -330,6 +412,9 @@ def train(args, ddp, rank, world_size, device):
                 (loss_sum * world_size / token_count).backward()
             if exact:
                 totals += loss_sum.detach()
+            elif jsd:
+                totals[0] += loss_sum.detach()
+                totals[1] += (scores[:, 0] == ids).sum()
             else:
                 totals += torch.stack((loss_sum.detach(), -advantages.sum(), ratios.detach().sum()))
 
@@ -349,6 +434,10 @@ def train(args, ddp, rank, world_size, device):
             if exact:
                 logs["teacher_kl"] = loss
                 objective_text = f"exact reverse KL {loss:.6f}"
+            elif jsd:
+                agreement, = sampled_metrics
+                logs.update(teacher_jsd=loss, teacher_top1_agreement=agreement)
+                objective_text = f"sparse JSD {loss:.6f} | teacher top-1 agreement {agreement:.3f}"
             else:
                 reverse_kl, ratio = sampled_metrics
                 logs.update(teacher_kl=reverse_kl, importance_ratio=ratio)
@@ -386,7 +475,9 @@ def train(args, ddp, rank, world_size, device):
             wandb_run.log(logs)
         if rank == 0 and args.save_every and (step % args.save_every == 0 or step == num_steps):
             checkpoint_dir = Path(get_base_dir()) / "chatopd_checkpoints" / args.save_tag
-            save_checkpoint(checkpoint_dir, step, student.state_dict(), None, meta, tokenizer=tokenizer)
+            save_checkpoint(checkpoint_dir, step, student.state_dict(), None,
+                            {**meta, "step": step, "opd_objective": args.objective,
+                             "student_source_step": meta.get("step")}, tokenizer=tokenizer)
             prune_checkpoints(checkpoint_dir, args.max_checkpoints)
 
     wandb_run.finish()
@@ -397,11 +488,20 @@ def main():
     add_model_args(parser)
     add_model_args(parser, "teacher-")
     parser.add_argument("--teacher-hf-backend", choices=("native", "transformers"), default="native")
-    parser.add_argument("--objective", choices=("sampled", "exact-reverse-kl"), default="sampled")
+    parser.add_argument("--teacher-vllm-url", help="Remote vLLM root URL, optional /v1 suffix")
+    parser.add_argument("--teacher-served-model", default="gemma-4-31B-it")
+    parser.add_argument("--teacher-tokenizer", help="Local Gemma tokenizer and chat template directory")
+    parser.add_argument("--teacher-batch-size", type=int, default=4)
+    parser.add_argument("--teacher-timeout", type=float, default=120)
+    parser.add_argument("--teacher-retries", type=int, default=2)
+    parser.add_argument("--temperature", type=float)
+    parser.add_argument("--top-k", type=int)
+    parser.add_argument("--prompt-column", default="prompt")
+    parser.add_argument("--objective", choices=("sampled", "exact-reverse-kl", "sparse-jsd"))
     parser.add_argument("--reverse-kl-backend", choices=("auto", "torch", "triton"), default="auto",
                         help="Exact reverse KL backend (auto uses Triton on NVIDIA CUDA when installed)")
     parser.add_argument("--dataset", default="hkab/vi-ifeval")
-    parser.add_argument("--dataset-split", default="test")
+    parser.add_argument("--dataset-split")
     parser.add_argument("--prompt-file", help="Local JSON, JSONL, or parquet with a prompt column")
     parser.add_argument("--prompt-format", choices=("chat", "raw"), default="chat")
     parser.add_argument("--device-type", choices=("cuda", "cpu", "mps"))
@@ -409,6 +509,7 @@ def main():
     parser.add_argument("--num-samples", type=int, default=1)
     parser.add_argument("--rollout-batch-size", type=int, default=4)
     parser.add_argument("--device-batch-size", type=int, default=1)
+    parser.add_argument("--gradient-checkpointing", action="store_true")
     parser.add_argument("--max-seq-len", type=int, default=2048)
     parser.add_argument("--max-new-tokens", type=int, default=128)
     parser.add_argument("--num-epochs", type=int, default=1)
@@ -426,7 +527,30 @@ def main():
         source, tag, step, hf_model = model_args(args, prefix)
         if hf_model and any(value is not None for value in (source, tag, step)):
             parser.error(f"Choose either a model source/tag/step or --{prefix.replace('_', '-')}hf-model")
-    if not (args.teacher_hf_model or args.teacher_model_tag):
+    remote = bool(args.teacher_vllm_url)
+    args.dataset_split = args.dataset_split or ("train" if remote else "test")
+    args.objective = args.objective or ("sparse-jsd" if remote else "sampled")
+    jsd = args.objective == "sparse-jsd"
+    if args.temperature is None:
+        args.temperature = .7 if jsd else 1.
+    if args.top_k is None:
+        args.top_k = 40 if jsd else 0
+    if not math.isfinite(args.temperature) or args.temperature <= 0 or args.top_k < 0:
+        parser.error("Invalid rollout temperature or top-k")
+    if not jsd and (args.temperature != 1. or args.top_k):
+        parser.error("Reverse KL requires untruncated temperature-1 sampling")
+    if remote:
+        if any(v is not None for v in model_args(args, "teacher_")) or args.teacher_hf_backend != "native":
+            parser.error("Choose either vLLM or a local teacher")
+        if not args.teacher_tokenizer or args.objective == "exact-reverse-kl" or args.prompt_format != "chat":
+            parser.error("vLLM requires --teacher-tokenizer, chat format and sparse-jsd or sampled")
+        if not args.prompt_file and args.dataset == "hkab/vi-ifeval":
+            parser.error("Supply an OPD training prompt file or dataset, not the default evaluation set")
+        if args.teacher_batch_size < 1 or args.teacher_retries < 0 or not 0 < args.teacher_timeout < math.inf:
+            parser.error("Invalid teacher connection settings")
+    elif jsd:
+        parser.error("sparse-jsd requires --teacher-vllm-url")
+    elif not (args.teacher_hf_model or args.teacher_model_tag):
         parser.error("Specify --teacher-hf-model or --teacher-model-tag")
     if args.teacher_hf_backend == "transformers" and not args.teacher_hf_model:
         parser.error("--teacher-hf-backend transformers requires --teacher-hf-model")
@@ -436,6 +560,8 @@ def main():
             parser.error(f"--{name.replace('_', '-')} must be positive")
     if not math.isfinite(args.lr) or args.lr <= 0 or not math.isfinite(args.weight_decay) or args.weight_decay < 0:
         parser.error("--lr must be positive and --weight-decay must be nonnegative")
+    if args.save_every and (Path(args.save_tag).name != args.save_tag or args.save_tag in ("", ".", "..")):
+        parser.error("Use one directory name for --save-tag")
     if args.save_every < 0:
         parser.error("--save-every must be nonnegative")
 
