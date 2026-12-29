@@ -1,7 +1,7 @@
 import sqlite3
 
-from nanollm.nsight_report import analyze_export
-from scripts.analyze_training_perf import render_traces, representative_steps
+from tools.nsight_report import analyze_export
+from tools.analyze_training_perf import render_traces, representative_steps
 
 
 def test_nsight_uses_process_scoped_launch_ids_and_merges_device_overlap(tmp_path):

@@ -1,27 +1,15 @@
-
 #!/usr/bin/env bash
 set -euo pipefail
 
-: "${QWEN_MODEL_PATH:?Set QWEN_MODEL_PATH to the local Qwen3.5 base snapshot}"
-GEMMA_TOKENIZER_PATH="${GEMMA_TOKENIZER_PATH:-${GEMMA_MODEL_PATH:-}}"
-: "${GEMMA_TOKENIZER_PATH:?Set GEMMA_TOKENIZER_PATH to the local Gemma 4 tokenizer directory}"
-: "${DATASET_ROOT:?Set DATASET_ROOT to the Gemma-tokenized parquet dataset}"
+: "${QWEN_MODEL_PATH:?Set QWEN_MODEL_PATH}"
+: "${GEMMA_TOKENIZER_PATH:?Set GEMMA_TOKENIZER_PATH}"
+: "${DATASET_ROOT:?Set DATASET_ROOT}"
 
-# Resolve paths
-QWEN_MODEL_PATH="$(cd -- "$QWEN_MODEL_PATH" && pwd -P)"
-GEMMA_TOKENIZER_PATH="$(cd -- "$GEMMA_TOKENIZER_PATH" && pwd -P)"
-DATASET_ROOT="$(cd -- "$DATASET_ROOT" && pwd -P)"
-
-cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../../.."
-
+export NANOLLM_CACHE_DIR="${NANOLLM_CACHE_DIR:-$PWD/.cache/nanollm}"
 export WANDB_MODE="${WANDB_MODE:-offline}"
 export NANOLLM_CORE_DATASET="${NANOLLM_CORE_DATASET:-HKAB/nanollm-core}"
-export PYTORCH_ALLOC_CONF=expandable_segments:True
 
-exec torchrun \
-    --standalone \
-    --nproc-per-node=8 \
-    -m scripts.base_train -- \
+exec torchrun --standalone --nproc-per-node="${NPROC_PER_NODE:-8}" -m scripts.base_train -- \
     --run qwen-ma-2b \
     --model-tag qwen-ma-2b \
     --wandb-project nanollm \

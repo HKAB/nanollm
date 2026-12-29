@@ -6,7 +6,7 @@ Normal `base_train` launches keep their existing timing and logging. There are t
 | --- | --- |
 | `--perf` | Each rank writes step timing, GPU memory samples, and allocator peaks to JSONL. A CUDA OOM during an instrumented phase also writes a failure record and attempts to save an allocator snapshot. |
 | `--profile-start-step N --profile-steps COUNT` | Enables metrics automatically and marks a bounded tracing window. Run under Nsight Systems to collect a timeline. Capture adds overhead during the window. |
-| `python -m scripts.analyze_training_perf DIR` | Optional offline analysis. Generates `DIR/report.html` after training. No analyzer runs inside the trainer. |
+| `python -m tools.analyze_training_perf DIR` | Optional offline analysis. Generates `DIR/report.html` after training. No analyzer runs inside the trainer. |
 
 The trainer prints the output path, which is `<model checkpoint directory>/perf/step-XXXXXX` with the starting optimizer step. A run resumed at step 500 writes to `perf/step-000500`. If profiling the same starting step again, use another model tag or move the previous performance folder first. Ranks write separate files, and telemetry adds no collectives in metrics-only mode.
 
@@ -49,7 +49,7 @@ For multiple local GPUs, replace `python -m scripts.base_train` with `torchrun -
 cache_root="${NANOLLM_CACHE_DIR:-$HOME/.cache/nanollm}"
 capture_dir="$cache_root/base_checkpoints/perf-capture/perf/step-000000"
 baseline_dir="$cache_root/base_checkpoints/perf-baseline/perf/step-000000"
-python -m scripts.analyze_training_perf "$capture_dir" \
+python -m tools.analyze_training_perf "$capture_dir" \
   --baseline "$baseline_dir" --warmup-steps 10
 ```
 
@@ -61,7 +61,7 @@ Place the `.nsys-rep` beside the rank JSONL files before running the analyzer. I
 
 ```bash
 nsys export --type sqlite --output "$capture_dir/base-train.sqlite" "$capture_dir/base-train.nsys-rep"
-python -m scripts.analyze_training_perf "$capture_dir"
+python -m tools.analyze_training_perf "$capture_dir"
 ```
 
 Start with a short warm capture using your normal compile settings. The report ranks CUDA kernels by total GPU time, shows launch count and mean and maximum duration, and groups kernels by forward, backward, optimizer, and other phases. It also shows each captured device's kernel-active time with overlaps merged and the longest host synchronization and blocking-copy calls. Kernel totals can overlap across streams and devices. Use the Nsight timeline to confirm whether a hot kernel or host call delays the step. [Nsight Systems SQLite schema and analysis](https://docs.nvidia.com/nsight-systems/AnalysisGuide/)

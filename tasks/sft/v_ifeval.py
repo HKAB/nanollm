@@ -44,7 +44,7 @@ def _find_v_ifeval_root(explicit_path: str | os.PathLike[str] | None) -> Path:
     if not registry_path.is_file():
         raise RuntimeError(
             f"V-IFEval was not found at {root}. Run "
-            "`bash scripts/setup_v_ifeval.sh` or set V_IFEVAL_PATH to its checkout."
+            "`bash bash/setup_v_ifeval.sh` or set V_IFEVAL_PATH to its checkout."
         )
     return root.resolve()
 
@@ -72,7 +72,7 @@ def load_instruction_registry(
             nltk.download = nltk_download
     except ModuleNotFoundError as error:
         raise RuntimeError(
-            "V-IFEval dependencies are missing. Run `bash scripts/setup_v_ifeval.sh`."
+            "V-IFEval dependencies are missing. Run `bash bash/setup_v_ifeval.sh`."
         ) from error
     return module.INSTRUCTION_DICT
 

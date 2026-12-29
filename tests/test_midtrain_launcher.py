@@ -15,12 +15,7 @@ class MidtrainLauncherTest(unittest.TestCase):
             root = Path(tmp)
             data = root / "train"
             data.mkdir()
-            (data / "manifest.json").write_text(json.dumps({
-                "world_size": 8, "seed": 42, "train_tokens": 7536640000,
-            }))
-            for i in range(408):
-                (data / f"{i}.parquet").touch()
-            env = dict(os.environ, DRY_RUN="1", NANOLLM_CACHE_DIR=tmp, DATASET_ROOT=str(data),
+            env = dict(PATH=os.environ["PATH"], DRY_RUN="1", NANOLLM_CACHE_DIR=tmp, DATASET_ROOT=str(data),
                        QWEN_MODEL_PATH=tmp, GEMMA_TOKENIZER_PATH=tmp)
 
             def save(tag, step, ranks=8):

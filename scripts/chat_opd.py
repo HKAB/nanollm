@@ -31,14 +31,14 @@ from nanollm.common import (
     get_peak_flops,
     print0,
 )
-from nanollm.opd_vllm import (
-    TurnStops,
+from nanollm.tokenizers.gemma4_tokenizer import TurnStops
+from nanollm.opd.vllm import (
     VLLMTeacher,
     sparse_jsd,
     student_prompt,
     teacher_prompt,
 )
-from nanollm.reverse_kl import linear_reverse_kl, resolve_reverse_kl_backend
+from nanollm.opd.reverse_kl import linear_reverse_kl, resolve_reverse_kl_backend
 from nanovllm import EngineConfig, LLMEngine, OutputSpec, SamplingParams
 
 
@@ -208,11 +208,8 @@ def phase_seconds(timings):
 def train(args, ddp, rank, world_size, device):
     from datasets import load_dataset
 
-    if args.prompt_file:
-        file_format = "parquet" if Path(args.prompt_file).suffix == ".parquet" else "json"
-        dataset = load_dataset(file_format, data_files=args.prompt_file, split="train")
-    else:
-        dataset = load_dataset(args.dataset, split=args.dataset_split)
+    file_format = "parquet" if Path(args.prompt_file).suffix == ".parquet" else "json"
+    dataset = load_dataset(file_format, data_files=args.prompt_file, split="train")
     dataset = dataset.select_columns([args.prompt_column]).shuffle(seed=args.seed)
     remote = bool(args.teacher_vllm_url)
     student, tokenizer, meta = load_native_model(*model_args(args), device, **args.model_kwargs)
@@ -500,9 +497,7 @@ def main():
     parser.add_argument("--objective", choices=("sampled", "exact-reverse-kl", "sparse-jsd"))
     parser.add_argument("--reverse-kl-backend", choices=("auto", "torch", "triton"), default="auto",
                         help="Exact reverse KL backend (auto uses Triton on NVIDIA CUDA when installed)")
-    parser.add_argument("--dataset", default="hkab/vi-ifeval")
-    parser.add_argument("--dataset-split")
-    parser.add_argument("--prompt-file", help="Local JSON, JSONL, or parquet with a prompt column")
+    parser.add_argument("--prompt-file", required=True, help="Local JSON, JSONL, or parquet with a prompt column")
     parser.add_argument("--prompt-format", choices=("chat", "raw"), default="chat")
     parser.add_argument("--device-type", choices=("cuda", "cpu", "mps"))
     parser.add_argument("--rollout-prompts", type=int, default=4)
@@ -528,7 +523,6 @@ def main():
         if hf_model and any(value is not None for value in (source, tag, step)):
             parser.error(f"Choose either a model source/tag/step or --{prefix.replace('_', '-')}hf-model")
     remote = bool(args.teacher_vllm_url)
-    args.dataset_split = args.dataset_split or ("train" if remote else "test")
     args.objective = args.objective or ("sparse-jsd" if remote else "sampled")
     jsd = args.objective == "sparse-jsd"
     if args.temperature is None:
@@ -544,8 +538,6 @@ def main():
             parser.error("Choose either vLLM or a local teacher")
         if not args.teacher_tokenizer or args.objective == "exact-reverse-kl" or args.prompt_format != "chat":
             parser.error("vLLM requires --teacher-tokenizer, chat format and sparse-jsd or sampled")
-        if not args.prompt_file and args.dataset == "hkab/vi-ifeval":
-            parser.error("Supply an OPD training prompt file or dataset, not the default evaluation set")
         if args.teacher_batch_size < 1 or args.teacher_retries < 0 or not 0 < args.teacher_timeout < math.inf:
             parser.error("Invalid teacher connection settings")
     elif jsd:

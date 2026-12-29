@@ -4,7 +4,7 @@ import sys
 import pytest
 import torch
 
-from nanollm.opd_vllm import VLLMTeacher, parse_scores, sparse_jsd
+from nanollm.opd.vllm import VLLMTeacher, parse_scores, sparse_jsd
 
 
 def test_grouped_jsd_gradient():

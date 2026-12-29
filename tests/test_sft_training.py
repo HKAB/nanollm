@@ -2,8 +2,8 @@ import pytest
 import torch
 import torch.distributed as dist
 
-from nanollm.sft_core import direct_prompt, evaluate_direct
-from nanollm.sft_training import (
+from nanollm.sft.core import direct_prompt, evaluate_direct
+from nanollm.sft.training import (
     backward_update,
     finish_update,
     synthetic_batch,

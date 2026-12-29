@@ -10,7 +10,7 @@ import pytest
 
 from scripts import check_test_leakage as scanner
 from scripts import pretokenize
-from scripts.leakage_index import file_identity, load_index
+from nanollm.leakage_index import file_identity, load_index
 from tasks.pretrain import core
 
 
@@ -138,3 +138,18 @@ def test_pretokenize_migrates_original_index_and_resumes(tmp_path, monkeypatch):
     with pytest.raises(ValueError, match="Indexed input changed after registration"):
         pretokenize.main()
     assert len(list(out.glob("*.parquet"))) == 2
+
+
+def test_same_named_files_and_failed_chunk_retry(tmp_path):
+    db = tmp_path / "chunks.db"
+    pretokenize.init_db(db)
+    first, second = ("train/data.jsonl", "extra/data.jsonl")
+    for name in (first, second):
+        pretokenize.register_chunks(db, name, 100, 1)
+    chunk = pretokenize.get_pending_chunks(db, first)[0][0]
+    other = pretokenize.get_pending_chunks(db, second)[0][0]
+    assert chunk != other
+    pretokenize.update_chunk_status(db, chunk, "DONE")
+    pretokenize.update_chunk_status(db, other, "ERROR")
+    assert pretokenize.get_pending_chunks(db, first) == []
+    assert pretokenize.get_pending_chunks(db, second) == [(other, 0, 100)]

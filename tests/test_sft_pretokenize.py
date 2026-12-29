@@ -10,23 +10,17 @@ it cannot be loaded (set QWEN_TOKENIZER to a local tokenizer dir to enable them)
 import os
 
 import pytest
-from nanollm.tokenizer import Tokenizer, get_tokenizer
+from nanollm.tokenizer import get_tokenizer
 
 import scripts.pretokenize as pt
 
 # -----------------------------------------------------------------------------
 # Tokenizer fixture (skips cleanly if unavailable)
 
-_TOKENIZER_CANDIDATES = [
-    os.environ.get("QWEN_TOKENIZER"),
-    "/home/truongnp5/Desktop/qwen35/Qwen3.5-0.8B",
-]
-
-
 def _load_tokenizer():
-    for cand in _TOKENIZER_CANDIDATES:
-        if cand and os.path.isfile(os.path.join(cand, "tokenizer.json")):
-            return Tokenizer.from_directory(cand)
+    path = os.getenv("QWEN_TOKENIZER") or os.getenv("QWEN_MODEL_PATH")
+    if path:
+        return get_tokenizer(path, architectures=["Qwen3_5ForConditionalGeneration"])
     try:
         return get_tokenizer("Qwen/Qwen3.5-0.8B-Base", architectures=["Qwen3_5ForConditionalGeneration"])
     except Exception:
@@ -155,3 +149,23 @@ class TestRenderBoundariesAndMask:
                     assert all(m == 0 for m in mask[i:i + len(sec_ids)]), f"{secret} supervised!"
         # at least some assistant tokens are supervised
         assert sum(mask) > 0
+
+
+def test_ma_chat_template_and_loss(monkeypatch):
+    from nanollm.tokenizers.gemma4_tokenizer import Gemma4Tokenizer
+
+    tokenizer = Gemma4Tokenizer(None)
+    monkeypatch.setattr(tokenizer, "get_bos_token_id", lambda: "^")
+    monkeypatch.setattr(tokenizer, "encode", list)
+    messages = pt.sharegpt_to_messages({"conversations": [
+        {"from": "human", "value": "Hi"},
+        {"from": "gpt", "value": "Hello"},
+        {"from": "human", "value": "More"},
+        {"from": "gpt", "value": "OK"},
+    ]})
+    ids, mask, boundaries = tokenizer.render_conversation({"messages": messages}, return_boundaries=True)
+    text = "".join(ids)
+    assert text == ("^<|turn>user\nHi<turn|>\n<|turn>model\nHello<turn|>\n"
+                    "<|turn>user\nMore<turn|>\n<|turn>model\nOK<turn|>\n")
+    assert boundaries == [1, text.index("<|turn>user\nMore")]
+    assert "".join(t for t, m in zip(ids, mask) if m) == "Hello<turn|>OK<turn|>"

@@ -1,27 +1,10 @@
-"""
-Supervised fine-tuning (SFT) or RL-preference training.
-Run as:
-
-    torchrun --standalone --nproc_per_node=8 -m scripts.chat_sft -- \\
-        --dataset-root /path/to/sft_data \\
-        --num-iterations 2000
-
-Dataset format: parquet files under domain subdirectories, each with a 'messages' column.
-'messages' is a list of {"role": "user"/"assistant"/"system", "content": "..."} dicts,
-or a JSON-serialised string of the same structure.
-
-For RL-style training where only the last assistant turn is supervised:
-    --mask-history
-"""
-
-import sys
-import os
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+"""Supervised fine-tuning on packed Parquet from scripts.pretokenize --mode sft."""
 
 import argparse
 from datetime import timedelta
 import gc
 import os
+import sys
 
 os.environ["PYTORCH_ALLOC_CONF"] = "expandable_segments:True"
 os.environ.setdefault("TORCHINDUCTOR_CACHE_DIR", os.path.join(os.path.expanduser("~"), ".cache", "nanollm", "inductor"))
@@ -53,13 +36,13 @@ from nanollm.common import (
     get_peak_flops,
     print0,
 )
-from nanollm.dataloader import sft_loader, sft_pretokenized_loader
+from nanollm.dataloader import sft_pretokenized_loader
 from nanovllm import EngineConfig, LLMEngine, SamplingParams
 from nanollm.flash_attention import HAS_FA3
 from nanollm.loss_eval import evaluate_loss
-from nanollm.sft_core import evaluate_direct, prepare_core
-from nanollm.sft_training import backward_update, benchmark, finish_update, update_batches
-from nanollm.sft_benchmark import benchmark_packed, check_projection
+from nanollm.sft.core import evaluate_direct, prepare_core
+from nanollm.sft.training import backward_update, benchmark, finish_update, update_batches
+from nanollm.sft.benchmark import benchmark_packed, check_projection
 from nanollm.cuda_memory import reclaim_cuda_cache
 from scripts.chat_eval import run_chat_eval
 from tasks.sft.registry import CHAT_TASKS, CHAT_TASKS_BY_NAME
@@ -76,10 +59,8 @@ parser.add_argument("--model-tag", type=str, default=None, help="model tag to lo
 parser.add_argument("--model-step", type=int, default=None, help="model step to load from")
 parser.add_argument("--load-optimizer", type=int, default=1, help="warm-start optimizer from pretrained checkpoint (0=no, 1=yes)")
 # Dataset
-parser.add_argument("--dataset-root", type=str, help="root folder whose subdirectories are domains; each domain contains parquet files with a 'messages' column")
-parser.add_argument("--buffer-size", type=int, default=128, help="per-domain conversation buffer size for best-fit packing")
-parser.add_argument("--mask-history", action="store_true", help="only supervise the last assistant turn (RL-style); default: supervise all assistant turns (SFT-style)")
-parser.add_argument("--pretokenized", action="store_true", help="dataset-root is an offline neat-packed SFT dataset (scripts/pretokenize.py --mode sft); uses block-diagonal attention")
+parser.add_argument("--dataset-root", help="Directory of pretokenized SFT shards")
+parser.add_argument("--pretokenized", action="store_true", help=argparse.SUPPRESS)  # Legacy launchers
 # Training horizon
 parser.add_argument("--num-iterations", type=int, default=0, help="number of optimisation steps")
 # Batch sizes
@@ -144,8 +125,8 @@ add_checkpoint_retention_arg(parser)
 args = parser.parse_args()
 if args.benchmark_steps < 0 or (not args.benchmark_steps and (args.num_iterations <= 0 or not args.dataset_root)):
     parser.error("Specify --dataset-root and positive --num-iterations, or --benchmark-steps N")
-if (args.benchmark_packed or args.check_projection) and not (args.benchmark_steps and args.dataset_root and args.pretokenized):
-    parser.error("Packed benchmarks and parity checks require --benchmark-steps, --pretokenized and --dataset-root")
+if (args.benchmark_packed or args.check_projection) and not (args.benchmark_steps and args.dataset_root):
+    parser.error("Packed benchmarks and parity checks require --benchmark-steps and --dataset-root")
 if args.gradient_checkpointing_interval < 1 or (args.gradient_checkpointing_interval != 1 and not args.gradient_checkpointing):
     parser.error("Use a positive interval with --gradient-checkpointing")
 if args.direct_core_batch_size < 1 or args.direct_core_max_per_task == 0:
@@ -216,9 +197,9 @@ if args.assistant_only_lm_head or args.check_projection:
     model.assistant_only_lm_head = args.assistant_only_lm_head
 print0(f"Assistant-only LM head: {args.assistant_only_lm_head}")
 orig_model = model
-if args.pretokenized and not args.no_compile:
+if not args.no_compile:
     print0("!" * 80)
-    print0("WARNING: --pretokenized uses per-batch-varying cu_seqlens for block-diagonal")
+    print0("WARNING: Packed SFT uses per-batch-varying cu_seqlens for block-diagonal")
     print0("attention, which is incompatible with torch.compile(dynamic=False). Forcing")
     print0("--no-compile. (Revisit dynamic=True once training is confirmed working.)")
     print0("!" * 80)
@@ -314,7 +295,7 @@ def run_direct(step):
 # Dataloaders
 if args.benchmark_steps and not args.dataset_root:
     train_loader = None
-elif args.pretokenized:
+else:
     print0("Loading SFT dataloader — mode: pretokenized (offline neat-packed, block-diagonal)")
     train_loader = sft_pretokenized_loader(
         args.device_batch_size, args.max_seq_len, split="train",
@@ -323,19 +304,6 @@ elif args.pretokenized:
     build_val_loader = lambda: sft_pretokenized_loader(
         args.device_batch_size, args.max_seq_len, split="val",
         dataset_root=args.dataset_root, device=device,
-    )
-else:
-    mode_str = "RL (last-turn only)" if args.mask_history else "SFT (all assistant turns)"
-    print0(f"Loading SFT dataloader — mode: {mode_str}")
-    train_loader = sft_loader(
-        args.device_batch_size, args.max_seq_len, split="train",
-        dataset_root=args.dataset_root, tokenizer=tokenizer,
-        device=device, buffer_size=args.buffer_size, mask_history=args.mask_history,
-    )
-    build_val_loader = lambda: sft_loader(
-        args.device_batch_size, args.max_seq_len, split="val",
-        dataset_root=args.dataset_root, tokenizer=tokenizer,
-        device=device, buffer_size=args.buffer_size, mask_history=args.mask_history,
     )
 
 # -----------------------------------------------------------------------------

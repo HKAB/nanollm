@@ -1,0 +1,87 @@
+import json
+import sys
+from dataclasses import asdict
+
+import pytest
+import torch
+from tokenizers import Tokenizer, models, pre_tokenizers
+
+from nanollm.tokenizers.gemma4_tokenizer import Gemma4Tokenizer, TurnStops
+from tasks.rl.ifbench import IFBench, break_ties
+
+
+def test_spoken_style_only_breaks_positive_ties():
+    texts = ["Đúng", "Đúng\nnhé", "- Đúng", "**Dạ**, đúng", "abc", "Dạ", "abc"]
+    scores = [1, 1, 1, 1, 0, 0, 0.99999]
+    result = break_ties(scores, texts, 1e-4)
+    assert result[0] == 1
+    assert result[0] > result[1] > result[2] > result[3] > result[6]
+    assert result[4:] == scores[4:]
+
+
+def write_split(root, split, ids):
+    row = {"prompt": "Xin chào", "instruction_id_list": ids, "kwargs": [{} for _ in ids]}
+    (root / f"{split}.jsonl").write_text(json.dumps(row) + "\n", encoding="utf-8")
+
+
+def test_strict_and_shaped_ifbench(tmp_path):
+    pytest.importorskip("ifbench.instructions_registry")
+    write_split(tmp_path, "train", ["detectable_format:json_format", "punctuation:no_comma"])
+    task = IFBench(tmp_path, "train", shaped=True)
+    row = task[0]
+    assert task.score(row, " ") == 0
+    assert task.score(row, "[1,2]") == 0.5
+    assert task.score(row, "**{}**", shaped=True) == pytest.approx(0.575)
+    assert not task.evaluate(row, "**{}**")
+    assert task.evaluate(row, "{}")
+    assert task.group_rewards(row, ["{}", "{\n}"]) == pytest.approx([1, 0.9999])
+
+
+def tiny_tokenizer():
+    tokens = ["<unk>", "<bos>", "<eos>", "<|turn>", "<turn|>", "user", "model", "{}", "[]", ","]
+    tokens += [str(i) for i in range(12)] + list("abcdefghij")
+    tokenizer = Tokenizer(models.WordLevel({t: i for i, t in enumerate(tokens)}, unk_token="<unk>"))
+    tokenizer.pre_tokenizer = pre_tokenizers.Whitespace()
+    tokenizer.add_special_tokens(tokens[:5])
+    return Gemma4Tokenizer(tokenizer)
+
+
+def test_ma_generation_prefix_and_stop():
+    tokenizer = tiny_tokenizer()
+    row = {"messages": [{"role": "user", "content": "a"}, {"role": "assistant", "content": ""}]}
+    assert tokenizer.render_for_completion(row) == [1, 3, 5, 22, 4, 3, 6]
+    assert TurnStops(tokenizer).get_eos_token_ids() == {2, 4}
+    assert tokenizer.get_eos_token_ids() == {2}
+
+
+def test_ifbench_nanovllm_step(tmp_path, monkeypatch):
+    pytest.importorskip("ifbench.instructions_registry")
+    from nanollm.checkpoint_manager import load_model, save_checkpoint
+    from nanollm.models.qwen import Qwen3_5ModelConfig, Qwen3_5Model
+    from scripts import chat_rl_grpo
+
+    monkeypatch.setenv("NANOLLM_CACHE_DIR", str(tmp_path))
+    torch.manual_seed(12)
+    config = Qwen3_5ModelConfig(
+        vocab_size=32, context_length=64, emb_dim=16, n_heads=2, n_layers=2, hidden_dim=32,
+        head_dim=8, n_kv_groups=1, layer_types=["linear_attention", "full_attention"],
+        linear_num_key_heads=2, linear_num_value_heads=2, linear_key_head_dim=8,
+        linear_value_head_dim=8, architectures=["QwenMaForCausalLM"],
+    )
+    model = Qwen3_5Model(config).float().eval()
+    model.init_weights()
+    save_checkpoint(tmp_path / "chatopd_checkpoints" / "tiny", 1, model.state_dict(), None,
+                    {"model_config": asdict(config)}, tokenizer=tiny_tokenizer())
+    for split in ("train", "val"):
+        write_split(tmp_path, split, ["detectable_format:json_format"])
+    monkeypatch.setattr(sys, "argv", [
+        "grpo", "--task", "ifbench", "--dataset-root", str(tmp_path), "--device-type", "cpu",
+        "--model-source", "opd", "--model-tag", "tiny", "--save-tag", "smoke",
+        "--rollout-prompts", "1", "--num-samples", "16", "--max-new-tokens", "1",
+        "--device-batch-size", "2", "--eval-every", "1", "--lr", "1e-4",
+    ])
+    chat_rl_grpo.main()
+    updated, _, meta = load_model("rl", torch.device("cpu"), phase="eval", model_tag="smoke")
+    assert meta["step"] == 1 and meta["user_config"]["ratio_level"] == "token"
+    assert torch.isfinite(updated.lm_head.weight).all()
+    assert not torch.equal(updated.lm_head.weight, model.lm_head.weight)

@@ -14,15 +14,10 @@ Two loaders, each for a different training stage:
       files, and the leftover files form a shared validation set (see
       _partition_files). The partition is identical on every rank.
 
-  sft_loader                                     — SFT / RL
-      Reads raw parquet files with a 'messages' field (chat format).
-      Tokenizes online via tokenizer.render_conversation(), then packs with
-      best-fit knapsack: fills each batch row with as many complete conversations
-      as possible, padding the remainder and masking non-assistant targets with -1.
+  sft_pretokenized_loader
+      Reads packed blocks with assistant loss masks and segment lengths.
 """
 
-import json as _json
-import os
 import random
 from contextlib import nullcontext
 
@@ -34,7 +29,6 @@ from nanollm.common import get_dist_info, print0
 from nanollm.dataset import (
     get_pretokenize_metadata,
     list_all_parquet_files,
-    list_parquet_files_by_domain,
 )
 
 # ---------------------------------------------------------------------------
@@ -183,166 +177,6 @@ def pretrain_loader_with_state(
 def pretrain_loader(*args, **kwargs):
     """pretrain_loader_with_state without the state dict yield."""
     for inputs, targets, _ in pretrain_loader_with_state(*args, **kwargs):
-        yield inputs, targets
-
-
-# ---------------------------------------------------------------------------
-# SFT / RL dataloader (best-fit knapsack, online tokenization)
-# ---------------------------------------------------------------------------
-
-def _sft_conv_iter(split, parquet_files, tokenizer, max_tokens, mask_history=False):
-    """
-    Infinite iterator over (token_ids, loss_mask) pairs from a parquet domain.
-
-    Reads the 'messages' column (JSON string or pyarrow list-of-structs) and
-    tokenizes with tokenizer.render_conversation().  Empty conversations are
-    skipped.  Conversations longer than max_tokens are truncated by
-    render_conversation's own max_tokens parameter.
-
-    Uses the same file-level / row-group-fallback sharding as _row_iter.
-    """
-    _, ddp_rank, _, ddp_world_size = get_dist_info()
-
-    paths = sorted(p for p in parquet_files if split in os.path.basename(p))
-    assert paths, f"No {split} parquet files found for SFT loader"
-
-    file_sharding = len(paths) >= ddp_world_size
-    if file_sharding:
-        paths = paths[ddp_rank::ddp_world_size]
-
-    while True:
-        for path in paths:
-            pf = pq.ParquetFile(path)
-            for rg_idx in range(pf.num_row_groups):
-                if not file_sharding and rg_idx % ddp_world_size != ddp_rank:
-                    continue
-                msgs_col = pf.read_row_group(rg_idx, columns=["messages"]).column("messages").to_pylist()
-                for msgs in msgs_col:
-                    # Handle JSON string storage or already-parsed list-of-dicts
-                    if isinstance(msgs, (str, bytes)):
-                        msgs = _json.loads(msgs)
-                    conversation = {"messages": msgs}
-                    ids, mask = tokenizer.render_conversation(
-                        conversation,
-                        max_tokens=max_tokens,
-                        mask_history=mask_history,
-                    )
-                    if ids:
-                        yield list(ids), list(mask)
-
-
-def sft_loader(
-    B, T, split,
-    dataset_root,
-    tokenizer,
-    device="cuda",
-    buffer_size=128,
-    mask_history=False,
-):
-    """
-    Multi-domain SFT / RL dataloader with best-fit knapsack packing.
-
-    Reads raw parquet files whose 'messages' column contains chat-format conversations
-    ([{"role": "user"/"assistant"/"system", "content": "..."}]).
-    Online tokenization via tokenizer.render_conversation() — no pre-tokenization needed.
-
-    Packing strategy (best-fit, no cropping):
-      - Each batch row has T+1 token slots.
-      - Greedily pack complete conversations using best-fit decreasing.
-      - Remaining space is padded; padded and non-assistant positions have target = -1.
-
-    Args:
-        mask_history: if True, only the last assistant turn is supervised (RL-style).
-                      if False (default), all assistant turns are supervised (SFT-style).
-    """
-    assert split in ("train", "val"), "split must be 'train' or 'val'"
-
-    domain_file_map = list_parquet_files_by_domain(dataset_root)
-    assert domain_file_map, f"No domain subdirectories with parquet files found in {dataset_root}"
-
-    domains = sorted(domain_file_map.keys())
-
-    _, _, _, ddp_world_size = get_dist_info()
-    for d in domains:
-        files = [f for f in domain_file_map[d] if split in os.path.basename(f)]
-        mode = ("file-sharding" if len(files) >= ddp_world_size
-                else f"row-group-fallback ({len(files)} files < {ddp_world_size} ranks)")
-        print0(f"  [sft] domain '{d}': {len(files)} {split} files → {mode}")
-
-    T1     = T + 1
-    pad_id = tokenizer.get_bos_token_id()  # EOS used as pad token
-
-    # render_conversation handles truncation via max_tokens; we pass T so every
-    # conversation fits in T slots, guaranteeing at least one conv per row.
-    _max_tok = T if not mask_history else T
-    domain_iters   = {
-        d: _sft_conv_iter(
-            split,
-            domain_file_map[d],
-            tokenizer,
-            _max_tok,
-            mask_history=mask_history,
-        )
-        for d in domains
-    }
-    domain_buffers = {d: [] for d in domains}
-
-    # Pre-allocated numpy row scratch (avoids per-step allocation)
-    row_ids_scratch  = np.empty(T1, dtype=np.int32)
-    row_mask_scratch = np.zeros(T1, dtype=np.int8)
-
-    # Pre-allocated pinned CPU ↔ GPU tensor pair
-    use_cuda   = device == "cuda"
-    cpu_buffer = torch.empty(2 * B * T, dtype=torch.long, pin_memory=use_cuda)
-    gpu_buffer = torch.empty(2 * B * T, dtype=torch.long, device=device)
-    cpu_inputs  = cpu_buffer[:B * T].view(B, T)
-    cpu_targets = cpu_buffer[B * T:].view(B, T)
-    inputs  = gpu_buffer[:B * T].view(B, T)
-    targets = gpu_buffer[B * T:].view(B, T)
-
-    while True:
-        for row_idx in range(B):
-            d   = random.choice(domains)
-            buf = domain_buffers[d]
-            it  = domain_iters[d]
-
-            # Top up buffer
-            while len(buf) < buffer_size:
-                buf.append(next(it))
-
-            # Initialise row with padding
-            row_ids_scratch[:]  = pad_id
-            row_mask_scratch[:] = 0
-            pos       = 0
-            remaining = T1
-
-            # Best-fit knapsack: pack complete conversations, no cropping
-            while remaining > 0:
-                best_i, best_len = -1, 0
-                for i, (cids, _) in enumerate(buf):
-                    clen = len(cids)
-                    if clen <= remaining and clen > best_len:
-                        best_i, best_len = i, clen
-
-                if best_i < 0:
-                    break  # nothing fits — remaining slots stay as padding
-
-                cids, cmask = buf.pop(best_i)
-                row_ids_scratch[pos:pos + best_len]  = cids
-                row_mask_scratch[pos:pos + best_len] = cmask
-                pos       += best_len
-                remaining -= best_len
-
-            # inp = row[:-1], tgt = row[1:] with mask applied
-            inp_t = torch.from_numpy(row_ids_scratch[:-1].astype(np.int64))
-            tgt_t = torch.from_numpy(row_ids_scratch[1:].astype(np.int64))
-            msk_t = torch.from_numpy(row_mask_scratch[1:])  # mask aligned to targets
-            tgt_t[msk_t == 0] = -1
-
-            cpu_inputs[row_idx].copy_(inp_t)
-            cpu_targets[row_idx].copy_(tgt_t)
-
-        gpu_buffer.copy_(cpu_buffer, non_blocking=use_cuda)
         yield inputs, targets
 
 

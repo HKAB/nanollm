@@ -2,14 +2,13 @@
 set -euo pipefail
 
 : "${DATASET_ROOT:?Set DATASET_ROOT to the Inkling-tokenized parquet dataset}"
-DATASET_ROOT="$(cd -- "$DATASET_ROOT" && pwd -P)"
 
 NPROC_PER_NODE="${NPROC_PER_NODE:-8}"
 MAX_SEQ_LEN="${MAX_SEQ_LEN:-8192}"
 DEVICE_BATCH_SIZE="${DEVICE_BATCH_SIZE:-1}"
 GRAD_ACCUM_STEPS="${GRAD_ACCUM_STEPS:-8}"
 NUM_ITERATIONS="${NUM_ITERATIONS:-200}"
-MODEL_TAG="${MODEL_TAG:-inkling2-mini-3b}"
+MODEL_TAG="${MODEL_TAG:-inkling_moe}"
 RESUME_FROM_STEP="${RESUME_FROM_STEP:--1}"
 
 for name in NPROC_PER_NODE MAX_SEQ_LEN DEVICE_BATCH_SIZE GRAD_ACCUM_STEPS NUM_ITERATIONS; do
@@ -23,39 +22,24 @@ total_batch_size=$((microbatch_tokens * GRAD_ACCUM_STEPS))
 eval_tokens=$((microbatch_tokens * 16))
 
 if [[ "$RESUME_FROM_STEP" == -1 ]]; then
-    : "${INKLING_TEACHER_PATH:?Set INKLING_TEACHER_PATH to the local Inkling-2-Mini-Base snapshot}"
-    INKLING_TEACHER_PATH="$(cd -- "$INKLING_TEACHER_PATH" && pwd -P)"
-    init_args=(--inkling-teacher-path "$INKLING_TEACHER_PATH")
-    if [[ -n "${INKLING_INIT_WEIGHTS:-}" ]]; then
-        INKLING_INIT_WEIGHTS="$(realpath -e -- "$INKLING_INIT_WEIGHTS")"
-        init_args+=(--inkling-init-weights "$INKLING_INIT_WEIGHTS")
-    fi
+    : "${INKLING_TOKENIZER:?Set INKLING_TOKENIZER to the Inkling tokenizer directory or HF repository}"
+    model_args=(--inkling-tokenizer "$INKLING_TOKENIZER")
 elif [[ "$RESUME_FROM_STEP" =~ ^(0|[1-9][0-9]*)$ ]]; then
-    init_args=(--resume-from-step "$RESUME_FROM_STEP")
+    model_args=(--resume-from-step "$RESUME_FROM_STEP")
 else
     printf 'RESUME_FROM_STEP must be -1 or a nonnegative integer\n' >&2
     exit 2
 fi
 
-cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../../.."
-
+export NANOLLM_CACHE_DIR="${NANOLLM_CACHE_DIR:-$PWD/.cache/nanollm}"
 export WANDB_MODE="${WANDB_MODE:-offline}"
-export PYTORCH_ALLOC_CONF=expandable_segments:True
-export NANOLLM_CACHE_DIR=/mnt/data/users/truongnp5/uv_env/nanoqwen35/.cache/nanollm
 
-# Defaults match the measured compiled run on 8× H100 80 GB.
-printf 'Inkling launch: %s ranks, %s tokens/update, %s updates\n' \
-    "$NPROC_PER_NODE" "$total_batch_size" "$NUM_ITERATIONS"
-
-exec torchrun \
-    --standalone \
-    --nproc-per-node="$NPROC_PER_NODE" \
-    -m scripts.base_train -- \
+exec torchrun --standalone --nproc-per-node="$NPROC_PER_NODE" -m scripts.base_train -- \
     --run "$MODEL_TAG" \
     --model-tag "$MODEL_TAG" \
     --wandb-project nanollm \
-    --wandb-tags "inkling2,3B,moe,pretrain" \
-    --inkling "${init_args[@]}" \
+    --wandb-tags "inkling2,moe,pretrain" \
+    --inkling "${model_args[@]}" \
     --dataset-root "$DATASET_ROOT" \
     --max-seq-len "$MAX_SEQ_LEN" \
     --num-iterations "$NUM_ITERATIONS" \

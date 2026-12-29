@@ -5,7 +5,7 @@ import torch
 from torch.nn import functional as F
 
 from nanollm.models.qwen import HAS_LIGER_KERNEL, Qwen3_5Model, Qwen3_5ModelConfig
-from nanollm.sft_benchmark import check_projection
+from nanollm.sft.benchmark import check_projection
 
 
 def make_model(device="cpu"):

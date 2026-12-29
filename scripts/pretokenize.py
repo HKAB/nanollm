@@ -7,8 +7,6 @@ import logging
 import os
 import orjson
 import sqlite3
-import shutil
-import subprocess
 
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -16,7 +14,7 @@ from nanollm.tokenizer import get_tokenizer
 from tqdm import tqdm
 from transformers import AutoTokenizer
 
-from scripts.leakage_index import benchmark_digest, entry_digest, index_offsets, jsonl_rows, load_index
+from nanollm.leakage_index import benchmark_digest, entry_digest, index_offsets, jsonl_rows, load_index
 
 logger = logging.getLogger(__name__)
 
@@ -242,7 +240,8 @@ def register_chunks(db_path, filename, file_size, cpu_count, indexed=False):
     chunk_size = file_size // cpu_count
 
     prefix = os.path.basename(filename)
-    if indexed:
+    if indexed or c.execute("SELECT 1 FROM chunks WHERE chunk_id = ? AND filename != ?",
+                            (prefix + "_part_0", filename)).fetchone():
         prefix += "_" + hashlib.sha256(os.fsencode(filename)).hexdigest()[:16]
         if c.execute("SELECT 1 FROM chunks WHERE filename = ? LIMIT 1", (filename,)).fetchone():
             conn.close()
@@ -261,7 +260,7 @@ def register_chunks(db_path, filename, file_size, cpu_count, indexed=False):
 def get_pending_chunks(db_path, filename):
     conn = sqlite3.connect(db_path)
     c = conn.cursor()
-    c.execute("SELECT chunk_id, start_byte, end_byte FROM chunks WHERE filename = ? AND status = 'PENDING'", (filename,))
+    c.execute("SELECT chunk_id, start_byte, end_byte FROM chunks WHERE filename = ? AND status IN ('PENDING', 'ERROR')", (filename,))
     pending = c.fetchall()
     conn.close()
     return pending
@@ -344,8 +343,12 @@ def chunk_offsets(offsets, filename, start, end):
 def eligible_rows(filename, start, end, offsets):
     skip = set(offsets)
     for offset, line in jsonl_rows(filename, start, end):
-        if offset not in skip:
-            yield line
+        if offset in skip:
+            continue
+        try:
+            yield orjson.loads(line)
+        except orjson.JSONDecodeError:
+            logger.warning("Invalid JSON in %s at byte %d", filename, offset)
 
 
 def process_chunk(chunk_id, filename, start_byte, end_byte,
@@ -358,29 +361,24 @@ def process_chunk(chunk_id, filename, start_byte, end_byte,
         global_blocks = []
         file_counter = 0
 
-        for line in eligible_rows(filename, start_byte, end_byte, offsets):
-            try:
-                doc = orjson.loads(line)
-                text = doc.get('text', '')
-                if not text:
-                    continue
-
-                tokens = tokenizer(text, add_special_tokens=False).input_ids + [eos_id]
-                local_buffer.extend(tokens)
-
-                while len(local_buffer) >= chunk_size:
-                    global_blocks.append(local_buffer[:chunk_size])
-                    local_buffer = local_buffer[chunk_size:]
-
-                if len(global_blocks) >= write_threshold:
-                    out_path = os.path.join(output_dir, f"{chunk_id}_{file_counter}.parquet")
-                    table = pa.Table.from_arrays([pa.array(global_blocks)], names=["input_ids"])
-                    pq.write_table(table, out_path)
-                    global_blocks = []
-                    file_counter += 1
-
-            except Exception:
+        for doc in eligible_rows(filename, start_byte, end_byte, offsets):
+            text = doc.get('text', '')
+            if not text:
                 continue
+
+            tokens = tokenizer(text, add_special_tokens=False).input_ids + [eos_id]
+            local_buffer.extend(tokens)
+
+            while len(local_buffer) >= chunk_size:
+                global_blocks.append(local_buffer[:chunk_size])
+                local_buffer = local_buffer[chunk_size:]
+
+            if len(global_blocks) >= write_threshold:
+                out_path = os.path.join(output_dir, f"{chunk_id}_{file_counter}.parquet")
+                table = pa.Table.from_arrays([pa.array(global_blocks)], names=["input_ids"])
+                pq.write_table(table, out_path)
+                global_blocks = []
+                file_counter += 1
 
         if global_blocks:
             out_path = os.path.join(output_dir, f"{chunk_id}_{file_counter}.parquet")
@@ -433,30 +431,25 @@ def process_chunk_sft(chunk_id, filename, start_byte, end_byte,
             if len(block_buffer) >= write_threshold:
                 flush_blocks()
 
-        for line in eligible_rows(filename, start_byte, end_byte, offsets):
-            try:
-                doc = orjson.loads(line)
-                messages = sharegpt_to_messages(doc)
-                if not messages:
-                    continue
-                n_docs += 1
-
-                ids, mask, boundaries = tokenizer.render_conversation(
-                    {"messages": messages}, max_tokens=render_max, return_boundaries=True,
-                )
-                if not ids or sum(mask) == 0:
-                    n_empty += 1  # nothing to supervise
-                    continue
-
-                items, dropped = smart_chunk_conversation(ids, mask, boundaries, seq_len, long_doc)
-                n_dropped += dropped
-                item_buffer.extend(items)
-
-                if len(item_buffer) >= pack_chunk_size:
-                    pack_buffer()
-
-            except Exception:
+        for doc in eligible_rows(filename, start_byte, end_byte, offsets):
+            messages = sharegpt_to_messages(doc)
+            if not messages:
                 continue
+            n_docs += 1
+
+            ids, mask, boundaries = tokenizer.render_conversation(
+                {"messages": messages}, max_tokens=render_max, return_boundaries=True,
+            )
+            if not ids or sum(mask) == 0:
+                n_empty += 1  # nothing to supervise
+                continue
+
+            items, dropped = smart_chunk_conversation(ids, mask, boundaries, seq_len, long_doc)
+            n_dropped += dropped
+            item_buffer.extend(items)
+
+            if len(item_buffer) >= pack_chunk_size:
+                pack_buffer()
 
         pack_buffer()   # pack the trailing partial buffer
         flush_blocks()  # flush any remaining blocks
@@ -476,6 +469,7 @@ def run_sft(args, db_path, all_filename, offsets=None):
     )
 
     offsets = offsets or {}
+    failures = 0
     totals = {"docs": 0, "blocks": 0, "dropped": 0, "empty": 0}
     for filename in all_filename:
         file_size = os.path.getsize(filename)
@@ -509,8 +503,12 @@ def run_sft(args, db_path, all_filename, offsets=None):
                     for k in totals:
                         totals[k] += result.get(k, 0)
                 else:
+                    failures += 1
                     logger.error(f"Error in {chunk_id}: {result}")
                     update_chunk_status(db_path, chunk_id, "ERROR")
+
+    if failures:
+        raise RuntimeError(f"{failures} SFT chunks failed. See pipeline.log")
 
     # Dataset metadata so the loader/trainer can validate seq_len and find the pad id.
     pad_id = get_tokenizer_sft(args).get_bos_token_id()
@@ -533,6 +531,8 @@ def get_tokenizer_sft(args):
 
 def main():
     args = parse_args()
+    if args.chunk_size < 1 or args.seq_len < 2 or args.write_threshold < 1 or args.pack_chunk_size < 1:
+        raise ValueError("Packing sizes must be positive and SFT needs at least two tokens")
     if args.cpu_count < 1:
         raise ValueError("--cpu-count must be positive")
 
@@ -577,6 +577,7 @@ def main():
         run_sft(args, db_path, all_filename, offsets)
         return
 
+    failures = 0
     global_leftover_buffer = []
 
     for filename in all_filename:
@@ -609,6 +610,7 @@ def main():
                     update_chunk_status(db_path, chunk_id, "DONE")
                     global_leftover_buffer.extend(result)
                 else:
+                    failures += 1
                     logger.error(f"Error in {chunk_id}: {result}")
                     update_chunk_status(db_path, chunk_id, "ERROR")
 
@@ -634,6 +636,8 @@ def main():
         if global_leftover_buffer:
             logger.info(f"Dropped final absolute remainder of {len(global_leftover_buffer)} tokens.")
 
+    if failures:
+        raise RuntimeError(f"{failures} pretraining chunks failed. See pipeline.log")
     logger.info("Pretokenized Dataset Generation Complete.")
 
 

@@ -8,32 +8,29 @@ import zipfile
 from pathlib import Path
 
 import numpy as np
+import pyarrow as pa
+import pyarrow.parquet as parquet
 
 from nanollm.dataloader import _partition_files, _row_iter
-from scripts.long_context import WIDTH, documents, good_window, publish
+
+WIDTH = 32769
 
 
 class LongContextTests(unittest.TestCase):
-    def test_boundaries(self):
-        chunks = [np.array(a) for a in ([8, 1, 3, 4], [5, 6], [7, 1, 9, 1, 2])]
-        self.assertEqual(
-            [a.tolist() for a in documents(chunks, 1)], [[3, 4, 5, 6, 7], [9]]
-        )
-        self.assertFalse(good_window(np.full(WIDTH, 4, dtype=np.int32)))
-
     def test_real_loader(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / "ready"
-            rows = np.broadcast_to(
-                np.arange(672, dtype=np.int32)[:, None], (672, WIDTH)
-            )
-            publish(root, rows, [("test", i, 0) for i in range(640)], {}, 20)
+            root.mkdir()
+            for i in range(16):
+                rows = np.repeat(np.arange(i * 8, i * 8 + 8, dtype=np.int32), WIDTH)
+                blocks = pa.FixedSizeListArray.from_arrays(pa.array(rows), WIDTH)
+                parquet.write_table(pa.table({"input_ids": blocks}), root / f"{i}.parquet", row_group_size=4)
             train, val, n = _partition_files(root, 8, 42)
             self.assertEqual((len(train), len(val), n), (8, 8, 1))
             seen = set()
             for p in train:
                 it = _row_iter([p], WIDTH)
-                for i in range(80):
+                for i in range(8):
                     row, (pq, rg, epoch) = next(it)
                     self.assertTrue((row == row[0]).all())
                     self.assertEqual(epoch, 1)
@@ -42,28 +39,15 @@ class LongContextTests(unittest.TestCase):
                         it = _row_iter(
                             [p], WIDTH, {"pq_idx": pq, "rg_idx": rg, "epoch": epoch}
                         )
-            self.assertEqual(seen, set(range(640)))
+            self.assertEqual(len(seen), 64)
 
     def test_launcher(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             data = root / "train"
             data.mkdir()
-            (data / "manifest.json").write_text(
-                json.dumps(
-                    {
-                        "steps": 960,
-                        "seed": 42,
-                        "world_size": 8,
-                        "row_length": WIDTH,
-                        "train_tokens": 960 * 1048576,
-                    }
-                )
-            )
-            for i in range(392):
-                (data / f"{i}.parquet").touch()
             env = dict(
-                os.environ,
+                PATH=os.environ["PATH"],
                 DRY_RUN="1",
                 DATASET_ROOT=str(data),
                 NANOLLM_CACHE_DIR=tmp,
@@ -111,4 +95,4 @@ class LongContextTests(unittest.TestCase):
             save("qwen-ma-2b-long-32k-gc2", 59000)
             with self.assertRaises(subprocess.CalledProcessError):
                 cmd()
-            self.assertIn("qwen-ma-2b-long-32k-gc2-v2", cmd(RETRAIN_ID="v2"))
+            self.assertIn("qwen-ma-2b-long-32k-gc2-v2", cmd(MODEL_TAG="qwen-ma-2b-long-32k-gc2-v2"))

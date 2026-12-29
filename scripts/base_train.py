@@ -28,7 +28,6 @@ import torch._inductor.config as inductor_config
 import torch.distributed as dist
 import wandb
 
-from nanollm.exp.inkling import ALL_METHODS
 from nanollm.fp8 import Float8LinearConfig, convert_to_float8_training
 
 inductor_config.fx_graph_cache = True  # persist compiled FX graphs to disk
@@ -70,7 +69,6 @@ from nanollm.dataloader import (
 from nanovllm import EngineConfig, LLMEngine, SamplingParams
 from nanollm.report import get_report
 from nanollm.flash_attention import HAS_FA3
-from nanollm.inkling_init import initialize_from_inkling_mini, inkling_mini_student_config
 from nanollm.models.inkling import InklingConfig, InklingModel
 from nanollm.loss_eval import evaluate_loss
 from nanollm.models.qwen import Linear, Qwen3_5Model
@@ -155,17 +153,13 @@ parser.add_argument(
 parser.add_argument(
     "--inkling", action="store_true", help="train an Inkling MoE model",
 )
-parser.add_argument("--inkling-experiment", choices=tuple(ALL_METHODS))
-parser.add_argument("--inkling-experiment-dir", help="Prepared students and validation curves for the Inkling sweep")
 parser.add_argument("--inkling-config", help="JSON overrides for InklingConfig")
-parser.add_argument("--inkling-teacher-path", help="local Inkling-2-Mini-Base snapshot for sensitivity initialization")
-parser.add_argument("--inkling-init-weights", help="prepared student safetensors to load instead of recalibrating Base")
 parser.add_argument("--inkling-tokenizer", help="Inkling tokenizer directory or HF repository")
 parser.add_argument(
     "--gemma-tokenizer-path", "--gemma-model-path",
     help="Gemma 4 tokenizer directory or HF repo ID. Enables Qwen-Ma or LingMa.",
 )
-parser.add_argument("--dataset-root", type=str, required=True, help="root of merged flat shards (output of pretokenize_and_merge.py)")
+parser.add_argument("--dataset-root", type=str, required=True, help="Parquet shard directory from scripts.pretokenize")
 add_checkpoint_retention_arg(parser)
 args = parser.parse_args()
 if args.stage_from_tag is not None:
@@ -173,25 +167,16 @@ if args.stage_from_tag is not None:
         parser.error("--stage-from-tag requires a non-Inkling run with --model-tag and --resume-from-step")
     if args.resume_from_step >= args.num_iterations:
         parser.error("the stage must end after --resume-from-step")
-if args.inkling_init_weights and (not args.inkling_teacher_path or args.inkling_experiment):
-    parser.error("--inkling-init-weights requires --inkling-teacher-path outside experiment sweeps")
-if args.inkling_experiment or args.inkling_experiment_dir:
-    if not (args.inkling and args.inkling_experiment and args.inkling_experiment_dir
-            and args.inkling_teacher_path and not args.inkling_config and args.resume_from_step < 0):
-        parser.error("Inkling sweeps require a fresh run with the Base teacher, experiment ID and directory")
-    from nanollm.exp.inkling import initialize_student, record_validation, student_config, validation_loss
 if args.inkling:
     if args.moe_backend == "transformer_engine":
         parser.error("Inkling uses --moe-backend grouped_mm for grouped CUDA expert dispatch")
     if args.pretrained_model_path or args.gemma_tokenizer_path:
-        parser.error("--inkling uses --inkling-tokenizer or --inkling-teacher-path")
-    if args.resume_from_step < 0 and not (args.inkling_tokenizer or args.inkling_teacher_path):
-        parser.error("a new Inkling run requires --inkling-tokenizer or --inkling-teacher-path")
-    if args.inkling_tokenizer and args.inkling_teacher_path:
-        parser.error("teacher initialization uses the tokenizer in the snapshot")
-    if args.resume_from_step >= 0 and (args.inkling_config or args.inkling_tokenizer or args.inkling_teacher_path):
+        parser.error("--inkling cannot use a pretrained model or Gemma tokenizer")
+    if args.resume_from_step < 0 and not args.inkling_tokenizer:
+        parser.error("a new Inkling run requires --inkling-tokenizer")
+    if args.resume_from_step >= 0 and (args.inkling_config or args.inkling_tokenizer):
         parser.error("Inkling resume uses the checkpoint configuration and tokenizer")
-elif not args.pretrained_model_path or args.inkling_config or args.inkling_tokenizer or args.inkling_teacher_path:
+elif not args.pretrained_model_path or args.inkling_config or args.inkling_tokenizer:
     parser.error("standard pretraining requires --pretrained-model-path and Inkling options require --inkling")
 if args.moe_backend == "grouped_mm" and not args.inkling:
     parser.error("--moe-backend grouped_mm requires --inkling")
@@ -269,9 +254,7 @@ else:
 # Initialize the Model
 
 base_dir = get_base_dir()
-default_tag = "pretrained_0.8B"
-if args.inkling:
-    default_tag = "inkling_moe_mini" if args.inkling_teacher_path else "inkling_moe"
+default_tag = "inkling_moe" if args.inkling else "pretrained_0.8B"
 output_dirname = args.model_tag or default_tag
 checkpoint_dir = os.path.join(base_dir, "base_checkpoints", output_dirname)
 resume_dir = checkpoint_dir
@@ -300,30 +283,16 @@ elif args.inkling:
         with open(args.inkling_config, encoding="utf-8") as handle:
             overrides = json.load(handle)
     overrides.setdefault("context_length", args.max_seq_len)
-    if args.inkling_experiment:
-        config = student_config(args.inkling_experiment, args.max_seq_len)
-    elif args.inkling_teacher_path:
-        config = inkling_mini_student_config(overrides)
-    else:
-        config = InklingConfig(**overrides)
+    config = InklingConfig(**overrides)
     if args.max_seq_len > config.context_length:
         parser.error("--max-seq-len exceeds the configured Inkling context length")
-    tokenizer = get_tokenizer(args.inkling_teacher_path or args.inkling_tokenizer, config.architectures)
+    tokenizer = get_tokenizer(args.inkling_tokenizer, config.architectures)
     if max(tokenizer.tokenizer.get_vocab().values()) >= config.vocab_size:
         parser.error("the tokenizer has token IDs outside the configured Inkling vocabulary")
     with torch.device("meta"):
         model = InklingModel(config)
-    if args.inkling_experiment:
-        model.to_empty(device=device)
-        initialize_student(model, args.inkling_experiment, args.inkling_experiment_dir, args.inkling_teacher_path)
-    elif args.inkling_teacher_path:
-        initialize_from_inkling_mini(
-            model, args.inkling_teacher_path, dataset_root=args.dataset_root,
-            device=device, weights=args.inkling_init_weights,
-        )
-    else:
-        model.to_empty(device=device)
-        model.init_weights()
+    model.to_empty(device=device)
+    model.init_weights()
     meta_data_loaded = {"model_config": asdict(config)}
 else:
     print0(f"Loading pretrained model from: {args.pretrained_model_path}")
@@ -702,15 +671,6 @@ def run_validation(steps):
         # weights without compiling a second large graph at step zero.
         eval_model = orig_model if isinstance(orig_model, InklingModel) else model
         with disable_fp8(eval_model):
-            if args.inkling_experiment:
-                bpt, count, fingerprint = validation_loss(eval_model, build_val_loader(), steps)
-                if master_process:
-                    timed_tokens = max(0, step - 11) * total_batch_size
-                    throughput = timed_tokens / total_training_time if total_training_time else None
-                    record_validation(args.inkling_experiment_dir, args.inkling_experiment, step,
-                                      step * total_batch_size, bpt, count, fingerprint,
-                                      throughput, get_max_memory() / 1024**3)
-                return bpt
             return evaluate_loss(eval_model, build_val_loader(), steps)
     finally:
         model.train()
@@ -805,7 +765,6 @@ while True:
                 "total_training_flops": flops_so_far,
                 "total_training_time": total_training_time,
                 "val/loss": val_loss,
-                **({"val/perplexity": 2 ** val_loss} if args.inkling_experiment else {}),
                 "system/gpu_memory_allocated_gib": get_current_memory() / (1024**3),
                 "system/gpu_memory_peak_gib": get_max_memory() / (1024**3),
             })

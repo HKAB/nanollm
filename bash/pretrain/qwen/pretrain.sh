@@ -1,18 +1,19 @@
-# Pre-training on pre-tokenized parquet files.
-# Pipeline: raw jsonl → pretokenize.sh → this script.
+#!/usr/bin/env bash
+set -euo pipefail
 
-export WANDB_MODE=offline
-export NANOLLM_CACHE_DIR=/mnt/data/users/truongnp5/uv_env/nanoqwen35/.cache/nanollm
-export NANOLLM_CORE_DATASET_REVISION=HKAB/nanollm-core
+: "${QWEN_MODEL_PATH:?Set QWEN_MODEL_PATH}"
+: "${DATASET_ROOT:?Set DATASET_ROOT}"
 
-PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
-torchrun --nproc_per_node=8 --rdzv-conf "timeout=7200" -m scripts.base_train -- \
+export NANOLLM_CACHE_DIR="${NANOLLM_CACHE_DIR:-$PWD/.cache/nanollm}"
+export WANDB_MODE="${WANDB_MODE:-offline}"
+export NANOLLM_CORE_DATASET="${NANOLLM_CORE_DATASET:-HKAB/nanollm-core}"
+
+exec torchrun --standalone --nproc-per-node="${NPROC_PER_NODE:-8}" -m scripts.base_train -- \
     --run qwen_0.8B \
     --wandb-project nanollm \
-    --wandb-entity hkab \
     --wandb-tags "0.8B,pretrain" \
-    --pretrained-model-path /mnt/data/huggingface/hub/models--Qwen--Qwen3.5-0.8B-Base/snapshots/dc7cdfe2ee4154fa7e30f5b51ca41bfa40174e68 \
-    --dataset-root /mnt/data/users/truongnp5/final_clean_data/vi_en_parquet_v1_pretokenized \
+    --pretrained-model-path "$QWEN_MODEL_PATH" \
+    --dataset-root "$DATASET_ROOT" \
     --max-seq-len 8192 \
     --num-iterations 57220 \
     --device-batch-size 2 \

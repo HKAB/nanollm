@@ -16,7 +16,7 @@ import unicodedata
 import orjson
 from tqdm import tqdm
 
-from scripts.leakage_index import INDEX_VERSION, file_identity, jsonl_rows, load_index
+from nanollm.leakage_index import INDEX_VERSION, file_identity, jsonl_rows, load_index
 
 WORDS = re.compile(r"\w+")
 RANGE_BYTES = 16 * 1024**2

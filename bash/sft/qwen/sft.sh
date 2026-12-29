@@ -1,25 +1,18 @@
 #!/usr/bin/env bash
-# SFT training from a previous pretrain checkpoint.
-#
-# Expected pipeline:
-#   raw ShareGPT jsonl -> bash/pretokenize_sft.sh -> this script
-#
-# Notes:
-# - This script loads weights (and optimizer state) from base pretrain phase.
-# - If your SFT data is raw messages parquet (not pretokenized), remove --pretokenized.
+set -euo pipefail
 
-export WANDB_MODE=offline
-export NANOLLM_CACHE_DIR=/mnt/data/users/truongnp5/uv_env/nanoqwen35/.cache/nanollm
+: "${MODEL_TAG:?Set MODEL_TAG}"
+: "${DATASET_ROOT:?Set DATASET_ROOT}"
 
-PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
-torchrun --nproc_per_node=8 --rdzv-conf "timeout=7200" -m scripts.chat_sft -- \
+export NANOLLM_CACHE_DIR="${NANOLLM_CACHE_DIR:-$PWD/.cache/nanollm}"
+export WANDB_MODE="${WANDB_MODE:-offline}"
+
+exec torchrun --standalone --nproc-per-node="${NPROC_PER_NODE:-8}" -m scripts.chat_sft -- \
     --run qwen_0.8B_sft \
-    --model-tag pretrained_0.8B \
-    --model-step 5000 \
+    --model-tag "$MODEL_TAG" \
     --load-optimizer 1 \
     --no-compile \
-    --dataset-root /mnt/data/users/truongnp5/final_clean_data/final_sft_pretokenized \
-    --pretokenized \
+    --dataset-root "$DATASET_ROOT" \
     --max-seq-len 8192 \
     --num-iterations 3000 \
     --device-batch-size 2 \

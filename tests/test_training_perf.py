@@ -3,7 +3,7 @@ import torch
 
 import nanollm.training_perf as training_perf
 from nanollm.training_perf import TrainingPerfRecorder
-from scripts.analyze_training_perf import complete_steps, read_run, render_report, update_stats
+from tools.analyze_training_perf import complete_steps, read_run, render_report, update_stats
 
 
 def write_run(directory, *, updates, captured=None):

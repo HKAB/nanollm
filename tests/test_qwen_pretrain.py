@@ -1,3 +1,6 @@
+import os
+
+import pytest
 import torch
 
 import nanollm.flash_attention as flash_attention
@@ -7,7 +10,9 @@ from nanovllm import EngineConfig, LLMEngine, SamplingParams
 
 
 def test_load_pretrained_and_inference():
-    pretrained_dir = "/home/truongnp5/Desktop/qwen35/Qwen3.5-0.8B"
+    pretrained_dir = os.getenv("QWEN_MODEL_PATH")
+    if not pretrained_dir:
+        pytest.skip("Set QWEN_MODEL_PATH to run pretrained inference")
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     
     # Load model and tokenizer

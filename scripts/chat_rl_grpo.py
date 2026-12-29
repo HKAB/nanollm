@@ -1,21 +1,11 @@
-"""
-Clipped group-relative policy optimization.
-
-1 GPU:
-python -m scripts.chat_rl_grpo
-
-8 GPUs:
-torchrun --standalone --nproc_per_node=8 -m scripts.chat_rl_grpo --run=default
-"""
+"""Clipped group-relative policy optimization with synchronous nanoVLLM rollouts."""
 
 import argparse
-import copy
 import itertools
 import math
 import os
 import re
 from pathlib import Path
-import sys
 from contextlib import contextmanager
 from time import perf_counter
 from types import SimpleNamespace
@@ -23,8 +13,6 @@ from types import SimpleNamespace
 import torch
 import torch.distributed as dist
 import wandb
-
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 
 def policy_terms(logits, targets, advantages, old_logprobs, *, ratio_level="sequence", clip_eps=0.2):
@@ -78,7 +66,7 @@ def main():
         print0,
     )
     from nanovllm import EngineConfig, LLMEngine, OutputSpec, SamplingParams
-    from tasks.sft.gsm8k import GSM8K
+    from nanollm.tokenizers.gemma4_tokenizer import Gemma4Tokenizer, TurnStops
 
     # -----------------------------------------------------------------------------
     # CLI arguments
@@ -89,18 +77,23 @@ def main():
     parser.add_argument("--sample-max-chars", type=int, default=800, help="maximum displayed characters per sample field")
     # Runtime
     parser.add_argument("--device-type", type=str, default="", help="cuda|cpu|mps (empty = autodetect)")
+    parser.add_argument("--task", choices=("gsm8k", "ifbench"), default="gsm8k")
+    parser.add_argument("--dataset-root", help="IFBench directory with train.jsonl and val.jsonl")
+    parser.add_argument("--ifbench-reward", choices=("strict", "shaped"), default="strict")
+    parser.add_argument("--style-weight", type=float, default=1e-4, help="IFBench spoken-style tie penalty")
+    parser.add_argument("--save-tag", help="Save native RL checkpoints under this run tag")
     # Model loading
-    parser.add_argument("--model-source", choices=("base", "sft", "rl"),
+    parser.add_argument("--model-source", choices=("base", "sft", "opd", "rl"),
                         help="native checkpoint stage (default: sft)")
     parser.add_argument("--model-tag", type=str, default=None, help="model tag to load from")
     parser.add_argument("--model-step", type=int, default=None, help="model step to load from")
     parser.add_argument("--hf-model", help="Hugging Face repo ID or local safetensors directory")
     parser.add_argument("--hf-backend", choices=("native", "transformers"), default="native",
                         help="load a registered native architecture by default; transformers is for comparison")
-    parser.add_argument("--hf-lr", type=float, default=1e-6, help="AdamW learning rate for --hf-model")
+    parser.add_argument("--lr", "--hf-lr", type=float, default=1e-6, help="AdamW learning rate for IFBench or HF models")
     # Training horizon
     parser.add_argument("--max-steps", type=int, default=None, help="cap rollout rounds for smoke tests")
-    parser.add_argument("--num-epochs", type=int, default=1, help="number of epochs over GSM8K")
+    parser.add_argument("--num-epochs", type=int, default=1, help="number of epochs over training prompts")
     # Batch sizes / sampling
     parser.add_argument("--device-batch-size", type=int, default=8, help="max batch size per forward pass")
     parser.add_argument("--rollout-batch-size", type=int,
@@ -111,7 +104,7 @@ def main():
     parser.add_argument("--minibatch-size", type=int, default=16,
                         help="completions per rank per optimizer update")
     parser.add_argument("--update-epochs", type=int, default=1, help="passes over each fixed rollout batch")
-    parser.add_argument("--ratio-level", choices=("sequence", "token", "sequence-sum"), default="sequence",
+    parser.add_argument("--ratio-level", choices=("sequence", "token", "sequence-sum"), default=None,
                         help="GSPO geometric mean, token GRPO, or raw sequence likelihood ratio")
     parser.add_argument("--clip-eps", type=float, default=0.2, help="ratio clipping around 1")
     # Generation
@@ -149,12 +142,47 @@ def main():
     use_transformers = bool(args.hf_model and args.hf_backend == "transformers")
     if args.sample_every < 0 or args.sample_max_chars < 1:
         parser.error("sample-every must be nonnegative and sample-max-chars must be positive")
+    ifbench = args.task == "ifbench"
+    if args.lr <= 0 or not math.isfinite(args.lr):
+        parser.error("--lr must be positive and finite")
+    if args.max_new_tokens < 1 or args.num_epochs < 1:
+        parser.error("max-new-tokens and num-epochs must be positive")
+    if args.save_tag and (use_transformers or Path(args.save_tag).name != args.save_tag or args.save_tag == ".."):
+        parser.error("--save-tag requires a single native checkpoint directory name")
+    args.ratio_level = args.ratio_level or ("token" if ifbench else "sequence")
+    evaluate = args.eval_every > 0 and args.eval_examples > 0
+    if ifbench:
+        if not args.dataset_root or use_transformers:
+            parser.error("IFBench requires --dataset-root and native nanoVLLM rollouts")
+        if not 0 <= args.style_weight <= 0.01:
+            parser.error("--style-weight must be between 0 and 0.01")
+        from tasks.rl.ifbench import IFBench
+
+        train_task = IFBench(args.dataset_root, "train", shaped=args.ifbench_reward == "shaped",
+                             style_weight=args.style_weight)
+        val_task = IFBench(args.dataset_root, "val") if evaluate else None
+    else:
+        from tasks.sft.gsm8k import GSM8K
+
+        train_task = GSM8K(subset="main", split="train", format_prompt=True)
+        val_task = GSM8K(subset="main", split="test", format_prompt=True) if evaluate else None
+    num_steps = (len(train_task) // args.rollout_prompts) * args.num_epochs
+    if not num_steps:
+        parser.error("Need at least --rollout-prompts training examples")
+    if args.max_steps is not None:
+        num_steps = min(num_steps, args.max_steps)
     user_config = vars(args).copy()
     # -----------------------------------------------------------------------------
 
     # Init compute/precision
     device_type = autodetect_device_type() if args.device_type == "" else args.device_type
-    ddp, ddp_rank, _, ddp_world_size, device = compute_init(device_type)
+    _, ddp_rank, _, ddp_world_size, device = compute_init(device_type)
+    ddp = ddp_world_size > 1
+    if ddp and not dist.is_initialized():
+        parser.error("Multi-process GRPO requires CUDA")
+    if args.rollout_prompts % ddp_world_size:
+        parser.error("rollout-prompts must be divisible by world size")
+    prompts_per_rank = args.rollout_prompts // ddp_world_size
     master_process = ddp_rank == 0 # this process will do logging, checkpointing etc.
 
     # wandb logging init
@@ -176,25 +204,40 @@ def main():
                 args.hf_model, allow_patterns=["config.json", "tokenizer.json", "*.safetensors"],
             )
         model, tokenizer, meta = load_pretrained_hf(model_dir, device, phase="eval")
-        # Match the Transformers path's FP32 trainable weights and AdamW.
-        model.float()
     else:
         model, tokenizer, meta = load_model(
             args.model_source or "sft", device, phase="eval", model_tag=args.model_tag, step=args.model_step,
         )
 
-    old_policy = copy.deepcopy(model).requires_grad_(False).eval()
-    engine = None if use_transformers else LLMEngine(
-        old_policy, tokenizer, EngineConfig(max_num_seqs=args.rollout_batch_size),
-    )
+    # Behavior logprobs stay fixed while the same weights move from rollout to training.
+    if ifbench or args.hf_model:
+        model.float()
+    stops = TurnStops(tokenizer) if isinstance(tokenizer, Gemma4Tokenizer) else tokenizer
+    eos_ids = stops.get_eos_token_ids() if ifbench else set()
 
+    def decode_completion(output):
+        ids = output.output_token_ids
+        if ids and ids[-1] in eos_ids:
+            ids = ids[:-1]
+        return tokenizer.decode(ids)
+
+    engine = None
+    if not use_transformers:
+        # Bound IFBench KV allocation by the prompt budget and generation limit.
+        blocks = None
+        if ifbench:
+            length = min(model.config.context_length, 2048 + args.max_new_tokens)
+            blocks = args.rollout_batch_size * math.ceil(length / EngineConfig.block_size)
+        engine = LLMEngine(model, stops, EngineConfig(
+            max_num_seqs=args.rollout_batch_size, num_kv_blocks=blocks,
+        ))
 
     rollout_backend = "transformers" if engine is None else "nanovllm"
     print0(f"Rollout backend: {rollout_backend} | max active sequences per rank: {args.rollout_batch_size}")
 
     def render_prompt(conversation):
         if not use_transformers:
-            return tokenizer.render_for_completion(conversation, enable_thinking=None)
+            return tokenizer.render_for_completion(conversation, enable_thinking=False if ifbench else None)
         if tokenizer.chat_template:
             text = tokenizer.apply_chat_template(
                 conversation["messages"][:-1], tokenize=False, add_generation_prompt=True,
@@ -240,7 +283,7 @@ def main():
                 torch.random.default_generator.manual_seed(seed)
                 if cuda_devices:
                     torch.cuda.manual_seed(seed)
-                generated = old_policy.generate(ids, attention_mask=torch.ones_like(ids), generation_config=config)
+                generated = model.generate(ids, attention_mask=torch.ones_like(ids), generation_config=config)
             completions = generated.sequences[:, len(prompt):]
             sampled = None
             if logprobs:
@@ -265,12 +308,6 @@ def main():
             ),
             output=OutputSpec(logprobs=logprobs),
         )
-
-    train_task = GSM8K(subset="main", split="train", format_prompt=True)
-    val_task = GSM8K(subset="main", split="test", format_prompt=True) if args.eval_every > 0 and args.eval_examples > 0 else None
-    num_steps = (len(train_task) // args.rollout_prompts) * args.num_epochs
-    if args.max_steps is not None:
-        num_steps = min(num_steps, args.max_steps)
 
     @contextmanager
     def measure_phase(timings, name, *, cuda=False):
@@ -339,15 +376,18 @@ def main():
             group = outputs[start:start + args.num_samples]
             with measure_phase(timings, "reward"):
                 prompt_text = tokenizer.decode(prompt)
-                reward_context = {**conversation, "completion_prompt": prompt_text}
-                completions = [tokenizer.decode(output.output_token_ids) for output in group]
-                group_rewards = [train_task.reward(reward_context, text) for text in completions]
+                completions = [decode_completion(output) for output in group]
+                if ifbench:
+                    group_rewards = train_task.group_rewards(conversation, completions)
+                else:
+                    reward_context = {**conversation, "completion_prompt": prompt_text}
+                    group_rewards = [train_task.reward(reward_context, text) for text in completions]
             if log_sample and prompt_idx == 0:
                 sample = {
                     "example": example_idx,
                     "prompt": prompt_text,
                     "completion": completions[0],
-                    "expected_answer": conversation.get("answer", ""),
+                    "expected_answer": conversation.get("answer", conversation.get("instruction_id_list", "")),
                     "completion_tokens": len(group[0].output_token_ids),
                 }
             for output in group:
@@ -379,7 +419,7 @@ def main():
         )
 
     # -----------------------------------------------------------------------------
-    # Simple evaluation loop for GSM8K pass@k
+    # Strict pass@k on held-out prompts
     def run_eval(task, max_examples, num_samples):
         for idx in range(ddp_rank, min(max_examples, len(task)), ddp_world_size):
             conversation = task[idx]
@@ -389,24 +429,26 @@ def main():
             for offset in range(0, num_samples, chunk_size):
                 outputs.extend(generate_rollouts(
                     prompt, num_samples=min(chunk_size, num_samples - offset),
-                    max_tokens=256, top_k=50, seed=42 + offset,
+                    max_tokens=args.max_new_tokens, top_k=0 if ifbench else 50, seed=42 + idx * num_samples + offset,
                 ))
-            yield [task.evaluate(conversation, tokenizer.decode(output.output_token_ids)) for output in outputs]
+            yield [task.evaluate(conversation, decode_completion(output)) for output in outputs]
 
     # -----------------------------------------------------------------------------
     # Training loop
 
     # Init the optimizer
-    optimizer = torch.optim.AdamW(model.parameters(), lr=args.hf_lr, weight_decay=args.weight_decay) if args.hf_model else model.setup_optimizer(
-        unembedding_lr=args.unembedding_lr,
-        embedding_lr=args.embedding_lr,
-        matrix_lr=args.matrix_lr,
-        weight_decay=args.weight_decay,
-    )
-
-    # Set the initial learning rate as a fraction of the base learning rate
+    if ifbench or args.hf_model:
+        optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
+    else:
+        optimizer = model.setup_optimizer(
+            unembedding_lr=args.unembedding_lr,
+            embedding_lr=args.embedding_lr,
+            matrix_lr=args.matrix_lr,
+            weight_decay=args.weight_decay,
+        )
+        for group in optimizer.param_groups:
+            group["lr"] *= args.init_lr_frac
     for group in optimizer.param_groups:
-        group["lr"] = group["lr"] * (1.0 if args.hf_model else args.init_lr_frac)
         group["initial_lr"] = group["lr"]
 
     # Learning rate scheduler: simple rampdown to zero over num_steps
@@ -414,14 +456,11 @@ def main():
         lrm = 1.0 - it / num_steps
         return lrm
 
-    if args.rollout_prompts % ddp_world_size:
-        parser.error("rollout-prompts must be divisible by world size")
-    prompts_per_rank = args.rollout_prompts // ddp_world_size
     rank_indices = itertools.cycle(range(ddp_rank, len(train_task), ddp_world_size))
     print0(f"{num_steps} rounds | {args.rollout_prompts * args.num_samples} completions per round")
 
     for step in range(num_steps):
-        old_policy.load_state_dict(model.state_dict())
+        model.eval()
         if engine is not None:
             engine.notify_weights_updated()
 
@@ -452,6 +491,8 @@ def main():
         sequences, old_logprobs, rewards, advantages, sample = collect_rollouts(
             step, rank_indices, timings, log_sample=log_sample,
         )
+        if ifbench:
+            model.train()
         num_rollouts = len(sequences)
         metrics = torch.zeros(2, device=device)
         lrm = get_lr_multiplier(step)
@@ -502,7 +543,7 @@ def main():
         reward = reward_sum / count
         advantage_mean = advantage_sum / count
         logs = {
-            "step": step,
+            "step": round_number,
             "loss": loss,
             "reward": reward,
             "advantage_mean": advantage_mean,
@@ -524,7 +565,7 @@ def main():
             average_decode_batch = decode_tokens / decode_steps
             logs["rollout/average_decode_batch_size"] = average_decode_batch
             timing_text += f" | avg decode batch: {average_decode_batch:.1f}"
-        print0(f"Round {step}/{num_steps} | loss: {loss:.6f} | reward: {reward:.4f} | entropy: {entropy:.4f} | {rollout_tok_per_sec:.1f} rollout tok/s | {timing_text}")
+        print0(f"Round {round_number}/{num_steps} | loss: {loss:.6f} | reward: {reward:.4f} | entropy: {entropy:.4f} | {rollout_tok_per_sec:.1f} rollout tok/s | {timing_text}")
         if sample is not None:
             for field in ("prompt", "completion", "expected_answer"):
                 value = str(sample[field])
@@ -536,7 +577,7 @@ def main():
             sample["reward"] = rewards[0].item()
             sample["advantage"] = advantages[0].item()
             print0(
-                f"Rollout sample | round {step} | example {sample['example']} "
+                f"Rollout sample | round {round_number} | example {sample['example']} "
                 f"| tokens: {sample['completion_tokens']} | expected: {sample['expected_answer']!r} "
                 f"| reward: {sample['reward']:.4f} | advantage: {sample['advantage']:.4f}\n"
                 f"  Prompt: {sample['prompt']!r}\n"
@@ -546,20 +587,24 @@ def main():
                 logs["rollout/sample"] = wandb.Table(columns=list(sample), data=[list(sample.values())])
         wandb_run.log(logs)
 
-        # Master process saves the model once in a while. Skip first step. Save last step.
-        if master_process and args.save_every > 0 and ((step > 0 and step % args.save_every == 0) or step == num_steps - 1):
+        # Checkpoint numbers count completed rounds.
+        if master_process and args.save_every > 0 and (round_number % args.save_every == 0 or round_number == num_steps):
             base_dir = get_base_dir()
-            checkpoint_dir = os.path.join(base_dir, "chatrl_checkpoints", f"step_{step:05d}")
+            checkpoint_dir = os.path.join(base_dir, "chatrl_checkpoints", args.save_tag or f"step_{round_number:05d}")
             if use_transformers:
                 model.save_pretrained(checkpoint_dir)
                 tokenizer.save_pretrained(checkpoint_dir)
             else:
                 save_checkpoint(
-                    checkpoint_dir, step, model.state_dict(), None,
-                    {"model_config": meta.get("model_config", {})}, tokenizer=tokenizer,
+                    checkpoint_dir, round_number, model.state_dict(), None,
+                    {"model_config": meta["model_config"], "step": round_number, "user_config": user_config},
+                    tokenizer=tokenizer,
                 )
             print(f"✅ Saved model checkpoint to {checkpoint_dir}")
-            prune_checkpoints(os.path.dirname(checkpoint_dir), args.max_checkpoints, step_directories=True)
+            if args.save_tag:
+                prune_checkpoints(checkpoint_dir, args.max_checkpoints)
+            else:
+                prune_checkpoints(os.path.dirname(checkpoint_dir), args.max_checkpoints, step_directories=True)
 
     # Log to report
     from nanollm.report import get_report

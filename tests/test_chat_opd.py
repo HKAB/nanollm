@@ -4,7 +4,7 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-from nanollm.reverse_kl import linear_reverse_kl
+from nanollm.opd.reverse_kl import linear_reverse_kl
 from scripts.chat_opd import collate_rollouts, completion_logprobs, importance_sampling
 
 
