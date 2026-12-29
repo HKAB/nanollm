@@ -54,7 +54,7 @@ def test_ma_generation_prefix_and_stop():
     assert tokenizer.get_eos_token_ids() == {2}
 
 
-@pytest.mark.parametrize("limit, updates", [(1, 0), (16, 1)])
+@pytest.mark.parametrize("limit, updates", [(1, 0), (16, 2)])
 def test_ifbench_nanovllm_step(tmp_path, monkeypatch, capsys, limit, updates):
     pytest.importorskip("ifbench.instructions_registry")
     from nanollm.checkpoint_manager import load_model, save_checkpoint
@@ -79,17 +79,22 @@ def test_ifbench_nanovllm_step(tmp_path, monkeypatch, capsys, limit, updates):
         "grpo", "--task", "ifbench", "--dataset-root", str(tmp_path), "--device-type", "cpu",
         "--model-source", "opd", "--model-tag", "tiny", "--save-tag", "smoke",
         "--rollout-prompts", "1", "--num-samples", "16", "--max-new-tokens", str(limit),
-        "--device-batch-size", "2", "--eval-every", "1", "--lr", "1e-4",
+        "--device-batch-size", "2", "--minibatch-size", "8", "--eval-every", "1", "--lr", "1e-3",
     ])
     chat_rl_grpo.main()
     summary = next(line for line in capsys.readouterr().out.splitlines() if line.startswith("Round 1/"))
     assert "truncated:" in summary and f"updates: {updates}" in summary
     if limit == 1:
         # One-token answers either run out of room or immediately emit a stop.
+        assert "| reward: 0.0000 |" in summary
         assert "finished pass: 0.0%" in summary and "trained: 0/16" in summary
         assert "truncated score: 0.0000" not in summary
+    else:
+        assert "trained: 16/16" in summary
+        assert float(summary.split("ref KL: ")[1].split()[0]) > 0
     assert "prompts/s | ETA 0:00:00" in summary
     updated, _, meta = load_model("rl", torch.device("cpu"), phase="eval", model_tag="smoke")
+    assert meta["user_config"]["kl_beta"] == 0.01
     assert meta["step"] == 1 and meta["user_config"]["ratio_level"] == "token"
     assert torch.isfinite(updated.lm_head.weight).all()
     assert torch.equal(updated.lm_head.weight, model.lm_head.weight) == (updates == 0)

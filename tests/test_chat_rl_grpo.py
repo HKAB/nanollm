@@ -137,18 +137,45 @@ def test_qwen3_pretrained_smoke():
     print(f'Qwen3 CPU: entropy={entropy.tolist()}, head_grad_norm={model.lm_head.weight.grad.norm().item():.6f}')
 
 
-def test_finished_only_advantages():
+def test_zero_reward_failures_participate_in_group_normalization():
     from scripts.chat_rl_grpo import group_advantages
 
-    scores = torch.tensor([[0., 1., 1., 1.], [1., 0., 0., 0.], [1., 1., 0., 0.], [0.] * 4])
-    finished = torch.tensor([[True, True, False, False], [True, False, False, False],
-                             [True, True, False, False], [False] * 4])
-    adv, active = group_advantages(scores, finished)
-    assert active.nonzero().tolist() == [[0, 0], [0, 1]]
-    torch.testing.assert_close(adv[0, :2], torch.tensor([-0.5, 0.5]) / 0.5001)
+    rewards = torch.tensor([[0., 1., 1., 0.], [1., 0., 0., 0.], [1.] * 4, [0.] * 4])
+    adv, active = group_advantages(rewards)
+    assert active[:2].all() and not active[2:].any()
+    torch.testing.assert_close(adv[0], torch.tensor([-0.5, 0.5, 0.5, -0.5]) / 0.5001)
+    assert adv[1, 0] > 0 and (adv[1, 1:] < 0).all()
     assert not adv[~active].any()
-    scores[~finished] = 0
-    torch.testing.assert_close(group_advantages(scores, finished)[0], adv)
+
+
+def test_reference_kl_matches_dense_value_and_gradient():
+    import copy
+    from scripts.chat_rl_grpo import reference_kl
+
+    torch.manual_seed(42)
+    model = torch.nn.Module()
+    model.lm_head = torch.nn.Linear(4, 7, bias=False)
+    model.logit_softcap = 0.0
+    reference = copy.deepcopy(model).eval().requires_grad_(False)
+    hidden = torch.randn(2, 4, 4, requires_grad=True)
+    frozen = hidden.detach().clone()
+    targets = torch.tensor([[-1, 1, 2, -1], [-1, -1, 3, -1]])
+    initial = reference_kl(model, hidden, reference, frozen, targets, "torch")
+    torch.testing.assert_close(initial, torch.zeros(2), atol=1e-6, rtol=0)
+    with torch.no_grad():
+        model.lm_head.weight[0].add_(0.5)
+    actual = reference_kl(model, hidden, reference, frozen, targets, "torch")
+    policy = model.lm_head(hidden).log_softmax(-1)
+    baseline = reference.lm_head(frozen).log_softmax(-1)
+    dense = (policy.exp() * (policy - baseline)).sum(-1)
+    expected = torch.stack([dense[0, 1:3].mean(), dense[1, 2]])
+    torch.testing.assert_close(actual, expected)
+    assert (actual > 0).all()
+    inputs = (hidden, model.lm_head.weight)
+    gradients = torch.autograd.grad(actual.mean(), inputs)
+    torch.testing.assert_close(gradients, torch.autograd.grad(expected.mean(), inputs))
+    assert not gradients[0][targets < 0].any()
+    assert reference.lm_head.weight.grad is None
 
 
 def test_drift_and_repetition_diagnostics():

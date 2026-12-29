@@ -11,7 +11,7 @@ fi
 export NANOLLM_CACHE_DIR="${NANOLLM_CACHE_DIR:-$PWD/.cache/nanollm}"
 export WANDB_MODE="${WANDB_MODE:-offline}"
 
-exec torchrun --standalone --nproc-per-node="${NPROC_PER_NODE:-8}" -m scripts.chat_rl_grpo -- \
+exec torchrun --standalone --nproc-per-node="${NPROC_PER_NODE:-4}" -m scripts.chat_rl_grpo -- \
     --task ifbench \
     --dataset-root "$DATASET_ROOT" \
     --model-source "${MODEL_SOURCE:-opd}" \
@@ -21,7 +21,7 @@ exec torchrun --standalone --nproc-per-node="${NPROC_PER_NODE:-8}" -m scripts.ch
     --rollout-prompts 128 --num-samples 8 \
     --rollout-batch-size 128 --minibatch-size 64 --device-batch-size 2 \
     --max-new-tokens 1024 \
-    --lr 5e-7 \
+    --lr 5e-7 --kl-beta 0.01 \
     --eval-every 20 --eval-examples 128 \
     --save-tag "${SAVE_TAG:-qwen-ma-grpo-$(date +%Y%m%d-%H%M%S)}" \
     --save-every 25 --max-checkpoints 3 \

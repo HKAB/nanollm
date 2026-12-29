@@ -40,16 +40,18 @@ NPROC_PER_NODE=1 RUN_NAME=dummy bash bash/rl/qwen-ma/rl.sh \
     --rollout-prompts 2 --num-samples 4 --rollout-batch-size 8 --max-steps 1 \
     --max-new-tokens 64 --eval-examples 2 --save-every 0
 
-# One epoch on eight GPUs
-bash bash/rl/qwen-ma/rl.sh
+# One epoch on four GPUs (default)
+NPROC_PER_NODE=4 bash bash/rl/qwen-ma/rl.sh
 ```
 
 The launcher loads the latest OPD step. Pass `--model-step N` to select one, or set `MODEL_SOURCE=sft` and the corresponding SFT tag. Use a fresh OPD checkpoint when comparing against earlier runs that trained on truncated answers.
 
-Each round uses nanoVLLM to sample eight answers for each of 128 prompts across all ranks, with a 1,024-token cap. The prompt count must divide evenly across ranks. On eight GPUs each rank receives 128 completions. Minibatches of 64 give up to two AdamW updates per round at an initial learning rate of `5e-7`. Each GPU processes two sequences per forward pass. The launcher validates on 128 prompts every 20 rounds and saves every 25 rounds.
+Each round uses nanoVLLM to sample eight answers for each of 128 prompts across all ranks, with a 1,024-token cap. The prompt count must divide evenly across ranks. On four GPUs each rank receives 256 completions. Minibatches of 64 give up to four AdamW updates per round at an initial learning rate of `5e-7`. Each GPU processes two sequences per forward pass. The launcher validates on 128 prompts every 20 rounds and saves every 25 rounds.
 
-The strict reward is the fraction of instructions satisfied. Use `--ifbench-reward shaped` for 0.15 credit per loose-only match. Truncated answers are scored for diagnostics only. GRPO computes advantages within each prompt using finished answers only. A group needs at least two finished answers with different scores. Empty global minibatches skip the optimizer step. Validation requires a natural stop and strict compliance with every instruction.
+Finished answers receive the fraction of instructions satisfied. Use `--ifbench-reward shaped` for 0.15 credit per loose-only match. Truncated answers receive zero and participate in group normalization. They get negative advantages when another answer in the group earns positive credit. Groups with identical rewards provide no training signal and are skipped. Validation requires a natural stop and strict compliance with every instruction.
 
-Read `reward` as the mean IFBench score among finished answers. Track `finished_pass_rate` alongside it to see how often an answer both finished and passed out of **all** rollouts. `reward_truncated` shows the raw checker score on incomplete answers. The log also reports the fraction of groups with no training signal, the 95th percentile of completion length, and the mean fraction of repeated token four-grams. Approximate KL and clip fraction measure policy drift on the completion tokens used for training.
+Each GPU keeps a frozen copy of the starting model. The loss adds `--kl-beta` (default `0.01`) times the exact KL divergence from the current policy to this reference, averaged over generated tokens per trained answer. Set `--kl-beta 0` to disable the extra model and computation.
 
-Checkpoints go to `$NANOLLM_CACHE_DIR/chatrl_checkpoints/$SAVE_TAG`. The default tag includes a timestamp. The launcher retains three checkpoints and saves weights, tokenizer and metadata. Loading with `MODEL_SOURCE=rl` starts a new optimizer.
+`reward` averages over all rollouts. Compare it with `reward_finished` and `finished_pass_rate`, the fraction of all rollouts that finished and passed every instruction. The console's truncated score (`rollout/truncated_checker_score`) is diagnostic only. `reference_kl` measures drift from the starting checkpoint and `kl_penalty` reports its contribution to the loss. Approximate KL and clip fraction track drift from the rollout policy within a round.
+
+Checkpoints go to `$NANOLLM_CACHE_DIR/chatrl_checkpoints/$SAVE_TAG`. The default tag includes a timestamp. The launcher retains three checkpoints and saves weights, tokenizer and metadata. Loading with `MODEL_SOURCE=rl` starts a new optimizer and uses that RL checkpoint as the new reference.

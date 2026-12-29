@@ -1,6 +1,7 @@
 """Clipped group-relative policy optimization with synchronous nanoVLLM rollouts."""
 
 import argparse
+import copy
 import itertools
 import math
 import os
@@ -16,18 +17,27 @@ import torch
 import torch.distributed as dist
 import wandb
 
+from nanollm.opd.reverse_kl import linear_reverse_kl, resolve_reverse_kl_backend
 
-def group_advantages(rewards, finished):
-    """Rows are prompt groups. Only finished answers with a useful comparison train."""
-    count = finished.sum(dim=1, keepdim=True).clamp_min(1)
-    mean = (rewards * finished).sum(dim=1, keepdim=True) / count
-    centered = (rewards - mean).masked_fill(~finished, 0)
-    std = (centered.square().sum(dim=1, keepdim=True) / count).sqrt()
-    # Identical fractional scores can have a tiny nonzero variance in float32.
-    high = rewards.masked_fill(~finished, -torch.inf).amax(dim=1, keepdim=True)
-    low = rewards.masked_fill(~finished, torch.inf).amin(dim=1, keepdim=True)
-    active = finished & (count >= 2) & (high > low)
+
+def group_advantages(rewards):
+    """Normalize over every answer, including zero-reward failures."""
+    centered = rewards - rewards.mean(dim=1, keepdim=True)
+    std = centered.square().mean(dim=1, keepdim=True).sqrt()
+    active = (rewards.amax(dim=1, keepdim=True) > rewards.amin(dim=1, keepdim=True)).expand_as(rewards)
     return (centered / (std + 1e-4)).masked_fill(~active, 0), active
+
+
+def reference_kl(model, hidden, reference, reference_hidden, targets, backend):
+    """Exact KL(policy || initial policy), averaged over generated tokens per answer."""
+    mask = targets >= 0
+    token_kl = linear_reverse_kl(
+        hidden[mask], model.lm_head.weight, reference_hidden[mask], reference.lm_head.weight,
+        student_softcap=model.logit_softcap, teacher_softcap=reference.logit_softcap,
+        backend=backend,
+    )
+    per_token = token_kl.new_zeros(targets.shape).masked_scatter(mask, token_kl)
+    return per_token.sum(dim=1) / mask.sum(dim=1).clamp_min(1)
 
 
 def repetition_rate(ids):
@@ -159,6 +169,7 @@ def main():
     parser.add_argument("--ratio-level", choices=("sequence", "token", "sequence-sum"), default=None,
                         help="GSPO geometric mean, token GRPO, or raw sequence likelihood ratio")
     parser.add_argument("--clip-eps", type=float, default=0.2, help="ratio clipping around 1")
+    parser.add_argument("--kl-beta", type=float, help="Frozen reference KL weight (IFBench default 0.01, 0 disables)")
     # Generation
     parser.add_argument("--max-new-tokens", type=int, default=256, help="max tokens to generate per sample")
     parser.add_argument("--temperature", type=float, default=1.0, help="sampling temperature")
@@ -195,6 +206,12 @@ def main():
     if args.sample_every < 0 or args.sample_max_chars < 1:
         parser.error("sample-every must be nonnegative and sample-max-chars must be positive")
     ifbench = args.task == "ifbench"
+    if args.kl_beta is None:
+        args.kl_beta = 0.01 if ifbench else 0.0
+    if not math.isfinite(args.kl_beta) or args.kl_beta < 0:
+        parser.error("--kl-beta must be finite and nonnegative")
+    if args.kl_beta and not ifbench:
+        parser.error("--kl-beta requires --task ifbench")
     if args.lr <= 0 or not math.isfinite(args.lr):
         parser.error("--lr must be positive and finite")
     if args.max_new_tokens < 1 or args.num_epochs < 1:
@@ -261,6 +278,12 @@ def main():
     # Behavior logprobs stay fixed while the same weights move from rollout to training.
     if ifbench or args.hf_model:
         model.float()
+    reference = None
+    if args.kl_beta:
+        # Snapshot once, before nanoVLLM allocates its cache or the optimizer changes weights.
+        reference = copy.deepcopy(model).eval().requires_grad_(False)
+        kl_backend = resolve_reverse_kl_backend("auto", device)
+        print0(f"Frozen initial policy | exact reference KL ({kl_backend}) | beta {args.kl_beta:g}")
     stops = TurnStops(tokenizer) if isinstance(tokenizer, Gemma4Tokenizer) else tokenizer
     eos_ids = stops.get_eos_token_ids() if ifbench else set()
 
@@ -561,16 +584,14 @@ def main():
         if ifbench:
             model.train()
         num_rollouts = len(sequences)
-        rewards, truncated_flags, lengths, repeats = records.unbind(dim=1)
+        checker_scores, truncated_flags, lengths, repeats = records.unbind(dim=1)
         finished = ~truncated_flags.bool()
-        eligible = finished if ifbench else torch.ones_like(finished)
-        group_adv, active = group_advantages(
-            rewards.view(-1, args.num_samples), eligible.view(-1, args.num_samples),
-        )
+        rewards = checker_scores.masked_fill(~finished, 0) if ifbench else checker_scores
+        group_adv, active = group_advantages(rewards.view(-1, args.num_samples))
         local = slice(ddp_rank * num_rollouts, (ddp_rank + 1) * num_rollouts)
         advantages = group_adv.flatten()[local].to(device)
-        train_mask = active.flatten()[local] if ifbench else eligible[local]
-        metrics = torch.zeros(2, device=device)
+        train_mask = active.flatten()[local] if ifbench else torch.ones(num_rollouts, dtype=torch.bool)
+        metrics = torch.zeros(3, device=device)
         drift = torch.zeros(3, device=device)
         updates = 0
         lrm = get_lr_multiplier(step)
@@ -583,10 +604,23 @@ def main():
                     indices = minibatch[offset:offset + args.device_batch_size]
                     inputs, targets, behavior_logprobs = collate_rollouts(sequences, old_logprobs, indices)
                     with measure_phase(timings, "forward", cuda=device.type == "cuda"):
+                        if reference is not None:
+                            with torch.no_grad():
+                                ref_hidden = reference(inputs, hidden_states_only=True)
+                            hidden = model(inputs, hidden_states_only=True)
+                            kl = reference_kl(model, hidden, reference, ref_hidden, targets, kl_backend)
+                            logits = model.project_logits(hidden)
+                            del hidden, ref_hidden
+                        else:
+                            logits = policy_logits(inputs)
                         losses, entropy = policy_terms(
-                            policy_logits(inputs), targets, advantages[indices], behavior_logprobs,
+                            logits, targets, advantages[indices], behavior_logprobs,
                             ratio_level=args.ratio_level, clip_eps=args.clip_eps, drift=drift,
                         )
+                        del logits
+                        if reference is not None:
+                            metrics[2] += kl.detach().sum()
+                            losses = losses + args.kl_beta * kl
                         loss = losses.sum() / global_size
                     with measure_phase(timings, "backward", cuda=device.type == "cuda"):
                         loss.backward()
@@ -606,28 +640,29 @@ def main():
         stats = torch.cat((metrics / args.update_epochs, drift, decode))
         if ddp:
             dist.all_reduce(stats)
-        loss_sum, entropy_sum, kl_sum, clipped, tokens, decode_steps, decode_tokens = stats.tolist()
+        loss_sum, entropy_sum, ref_sum, kl_sum, clipped, tokens, decode_steps, decode_tokens = stats.tolist()
         count = len(rewards)
         trained = int(active.sum()) if ifbench else count
         loss = loss_sum / max(trained, 1)
         entropy = entropy_sum / max(trained, 1)
+        ref_kl = ref_sum / max(trained, 1)
         approx_kl = kl_sum / max(tokens, 1)
         clip_fraction = clipped / max(tokens, 1)
         rollout_tokens = int(lengths.sum())
         truncated = int(truncated_flags.sum())
         p95 = int(lengths.kthvalue(math.ceil(0.95 * count)).values)
         reward_finished = rewards[finished].mean().item() if finished.any() else None
-        reward_truncated = rewards[~finished].mean().item() if truncated else None
+        reward_truncated = checker_scores[~finished].mean().item() if truncated else None
         finished_pass = (finished & (rewards >= 1)).float().mean().item()
         zero_groups = (~active.any(dim=1)).float().mean().item()
         repetition = repeats.mean().item()
-        reward = reward_finished if ifbench else rewards.mean().item()
+        reward = rewards.mean().item()
         logs = {
             "step": round_number,
             "loss": loss,
             "reward": reward,
             "reward_finished": reward_finished,
-            "reward_truncated": reward_truncated,
+            "rollout/truncated_checker_score": reward_truncated,
             "finished_pass_rate": finished_pass,
             "zero_advantage_groups": zero_groups,
             "repetition_rate": repetition,
@@ -642,6 +677,9 @@ def main():
             "completion_length": rollout_tokens / count,
             "lrm": lrm,
         }
+        if reference is not None and trained:
+            logs["reference_kl"] = ref_kl
+            logs["kl_penalty"] = args.kl_beta * ref_kl
         timing_logs = summarize_timings(timings)
         rollout_seconds = timing_logs["timing/rollout_max_s"]
         rollout_tok_per_sec = rollout_tokens / rollout_seconds if rollout_seconds > 0 else 0.0
@@ -667,10 +705,11 @@ def main():
             average_decode_batch = decode_tokens / decode_steps
             logs["rollout/average_decode_batch_size"] = average_decode_batch
             timing_text += f" | avg decode batch: {average_decode_batch:.1f}"
-        reward_text = f"{reward:.4f}" if reward is not None else "n/a"
+        if reference is not None:
+            timing_text += f" | ref KL: {ref_kl:.5f}" if trained else " | ref KL: n/a"
         truncated_text = f"{reward_truncated:.4f}" if reward_truncated is not None else "n/a"
         print0(
-            f"Round {round_number}/{num_steps} | loss: {loss:.6f} | reward: {reward_text} | entropy: {entropy:.4f}"
+            f"Round {round_number}/{num_steps} | loss: {loss:.6f} | reward: {reward:.4f} | entropy: {entropy:.4f}"
             f" | truncated score: {truncated_text} | finished pass: {finished_pass:.1%}"
             f" | zero-adv groups: {zero_groups:.1%} | trained: {trained}/{count} | updates: {updates}"
             f" | approx KL: {approx_kl:.5f} | clip: {clip_fraction:.1%}"
@@ -688,13 +727,14 @@ def main():
                     tail = budget // 2 if field == "completion" else 0
                     value = value[:budget - tail] + "…" + value[len(value) - tail:]
                 sample[field] = value
-            sample["checker_score"] = rewards[0].item()
+            sample["checker_score"] = checker_scores[0].item()
+            sample["reward"] = rewards[0].item()
             sample["used"] = bool(train_mask[0])
             sample["advantage"] = advantages[0].item()
             print0(
                 f"Rollout sample | round {round_number} | example {sample['example']} "
                 f"| tokens: {sample['completion_tokens']} | expected: {sample['expected_answer']!r} "
-                f"| stop: {sample['finish_reason']} | used: {sample['used']} | checker score: {sample['checker_score']:.4f} | advantage: {sample['advantage']:.4f}\n"
+                f"| stop: {sample['finish_reason']} | used: {sample['used']} | checker score: {sample['checker_score']:.4f} | reward: {sample['reward']:.4f} | advantage: {sample['advantage']:.4f}\n"
                 f"  Prompt: {sample['prompt']!r}\n"
                 f"  Completion: {sample['completion']!r}"
             )
