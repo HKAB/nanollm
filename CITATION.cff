@@ -1,0 +1,9 @@
+cff-version: 1.2.0
+message: "If you use nanoLLM, please cite this software and the datasets you used."
+title: nanoLLM
+type: software
+authors:
+  - name: HKAB
+    website: https://github.com/HKAB
+repository-code: https://github.com/HKAB/nanollm
+license: MIT

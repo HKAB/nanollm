@@ -1,6 +1,6 @@
 # Running the launchers
 
-[Install the dependencies](../README.md#install) first. Run commands from the repository root with the Python environment active. Set paths in your shell. Training defaults to `$PWD/.cache/nanollm` and offline W&B logging. Override `NANOLLM_CACHE_DIR`, `WANDB_MODE` and `NPROC_PER_NODE` as needed. Extra arguments go to the Python trainer.
+[Install the dependencies](../docs/README.md#install) first. Run commands from the repository root with the Python environment active. Set paths in your shell. Training defaults to `$PWD/.cache/nanollm` and offline W&B logging. Override `NANOLLM_CACHE_DIR`, `WANDB_MODE` and `NPROC_PER_NODE` as needed. Extra arguments go to the Python trainer.
 
 Start with [pretokenization](pretokenize/README.md). Pretraining, midtraining and SFT consume packed Parquet. OPD needs prompt text or chat histories for online generation. GRPO uses GSM8K for Qwen and Vietnamese IFBench for Qwen-MA.
 
