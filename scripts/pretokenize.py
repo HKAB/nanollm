@@ -518,6 +518,13 @@ def run_sft(args, db_path, all_filename, offsets=None):
     if failures:
         raise RuntimeError(f"{failures} SFT chunks failed. See pipeline.log")
 
+    # Completed chunks are skipped on resume, so check the output rather than this run's totals.
+    if not any(Path(args.output_dir).glob("*_sft_*.parquet")):
+        raise ValueError(
+            "No SFT blocks produced. Check for messages or conversations with supervised "
+            "assistant turns, leakage filtering and --long-doc. Retry in a fresh output directory."
+        )
+
     # Dataset metadata so the loader/trainer can validate seq_len and find the pad id.
     pad_id = get_tokenizer_sft(args).get_bos_token_id()
     meta = {"mode": "sft", "seq_len": args.seq_len, "pad_id": pad_id}
@@ -716,6 +723,11 @@ def main():
 
     if failures:
         raise RuntimeError(f"{failures} pretraining chunks failed. See pipeline.log")
+    if not any(Path(args.output_dir).glob("*.parquet")):
+        raise ValueError(
+            "No pretraining blocks produced. Check the text field and leakage filtering, "
+            "or supply at least --chunk-size tokens. Retry in a fresh output directory."
+        )
     logger.info("Pretokenized Dataset Generation Complete.")
 
 

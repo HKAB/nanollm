@@ -45,3 +45,11 @@ def test_chat_messages_match_sharegpt():
     assert pt.sharegpt_to_messages({"messages": messages}) == messages
     assert pt.sharegpt_to_messages({"conversations": [
         {"from": "human", "value": "Hi"}, {"from": "gpt", "value": "Hey"}]}) == messages
+
+
+def test_empty_sft_does_not_publish_metadata(tmp_path, monkeypatch):
+    monkeypatch.setattr(sys, "argv", ["pretokenize", "--mode", "sft", "--tokenizer", "test",
+                        "--input-dir", str(tmp_path), "--output-dir", str(tmp_path)])
+    with pytest.raises(ValueError, match="No SFT blocks produced"):
+        pt.run_sft(pt.parse_args(), tmp_path / "state.db", [])
+    assert not (tmp_path / "pretokenize_metadata.json").exists()
