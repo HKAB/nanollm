@@ -9,6 +9,7 @@ export WANDB_MODE="${WANDB_MODE:-offline}"
 export NANOLLM_CORE_DATASET="${NANOLLM_CORE_DATASET:-HKAB/nanollm-core}"
 
 exec torchrun --standalone --nproc-per-node="${NPROC_PER_NODE:-1}" -m scripts.base_train -- \
+    --model-tag ling_tiny \
     --run ling_tiny \
     --wandb-project nanollm \
     --wandb-tags "ling,tiny,pretrain" \

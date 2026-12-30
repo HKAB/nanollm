@@ -8,6 +8,8 @@ from pathlib import Path
 
 
 def complete(folder, step, ranks):
+    if not (folder / f"meta_{step:06}.json").is_file():
+        return False
     return zipfile.is_zipfile(folder / f"model_{step:06}.pt") and all(
         zipfile.is_zipfile(folder / f"optim_{step:06}_rank{i}.pt") for i in range(ranks)
     )

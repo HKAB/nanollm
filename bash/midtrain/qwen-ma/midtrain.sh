@@ -11,7 +11,8 @@ export NANOLLM_CORE_DATASET="${NANOLLM_CORE_DATASET:-HKAB/nanollm-core}"
 
 tag=${MODEL_TAG:-qwen-ma-2b-midtrain-b}
 end=${END_STEP:-58953}
-start=${START_STEP:-51800}
+# The stock pretraining launcher saves its final checkpoint at 57220.
+start=${START_STEP:-57220}
 source_tag=${SOURCE_TAG:-qwen-ma-2b}
 step=$(python3 -m nanollm.stage "$source_tag" "$tag" "$start" "${NPROC_PER_NODE:-8}")
 if (( step >= end )); then

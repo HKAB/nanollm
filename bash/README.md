@@ -1,6 +1,6 @@
 # Running the launchers
 
-Run commands from the repository root with the Python environment active. Set paths in your shell. Training defaults to `$PWD/.cache/nanollm` and offline W&B logging. Override `NANOLLM_CACHE_DIR`, `WANDB_MODE` and `NPROC_PER_NODE` as needed. Extra arguments go to the Python trainer.
+[Install the dependencies](../README.md#install) first. Run commands from the repository root with the Python environment active. Set paths in your shell. Training defaults to `$PWD/.cache/nanollm` and offline W&B logging. Override `NANOLLM_CACHE_DIR`, `WANDB_MODE` and `NPROC_PER_NODE` as needed. Extra arguments go to the Python trainer.
 
 Start with [pretokenization](pretokenize/README.md). Pretraining, midtraining and SFT consume packed Parquet. OPD needs prompt text or chat histories for online generation. GRPO uses GSM8K for Qwen and Vietnamese IFBench for Qwen-MA.
 
@@ -18,7 +18,7 @@ Start with [pretokenization](pretokenize/README.md). Pretraining, midtraining an
 | `rl/qwen/rl.sh` | `HF_MODEL` or `MODEL_TAG` |
 | `serve/vllm_serve_qwen_ma.sh` | `MODEL_PATH` to an exported model and vLLM installed in the current allocation |
 
-For SFT, set `MODEL_TAG` to the base checkpoint directory name. The latest step loads by default. Pin a specific step when needed.
+For SFT, set `MODEL_TAG` to the base checkpoint directory name. The latest step loads by default. Pin a specific step when needed. The default Ling base tag is `ling_tiny`. To resume a previous run stored under `pretrained_0.8B`, pass `--model-tag pretrained_0.8B` to the Ling launcher. SFT saves under `chatsft_checkpoints/step_XXXXX`. Use that directory name as the student tag for OPD. Use separate cache directories for independent experiments to avoid collisions at the same SFT step.
 
 ```bash
 MODEL_TAG=qwen-ma-2b-long-32k-gc2 DATASET_ROOT=data/packed/sft-ma STEPS=4250 \

@@ -3,16 +3,17 @@ import bisect
 import concurrent.futures
 import glob
 import hashlib
+import itertools
 import logging
 import os
-import orjson
 import sqlite3
+from pathlib import Path
 
+import orjson
 import pyarrow as pa
 import pyarrow.parquet as pq
 from nanollm.tokenizer import get_tokenizer
 from tqdm import tqdm
-from transformers import AutoTokenizer
 
 from nanollm.leakage_index import benchmark_digest, entry_digest, index_offsets, jsonl_rows, load_index
 
@@ -34,13 +35,13 @@ SHAREGPT_ROLE_MAP = {
 
 
 def sharegpt_to_messages(doc):
-    """Convert one ShareGPT record into the {"role","content"} messages format.
+    """Normalize ShareGPT or role/content messages for the chat renderer.
 
     Accepts the common ShareGPT layout ({"conversations":[{"from","value"}, ...]})
     and an optional top-level "system" field. Returns a messages list, or None if
     there is nothing usable.
     """
-    convs = doc.get("conversations")
+    convs = doc.get("conversations") or doc.get("messages")
     if not convs:
         return None
 
@@ -50,8 +51,8 @@ def sharegpt_to_messages(doc):
         messages.append({"role": "system", "content": sys_field})
 
     for turn in convs:
-        role = SHAREGPT_ROLE_MAP.get(turn.get("from"))
-        content = turn.get("value")
+        role = SHAREGPT_ROLE_MAP.get(turn.get("from", turn.get("role")))
+        content = turn.get("value", turn.get("content"))
         if role is None or content is None:
             continue
         # A system turn is only valid at the very beginning of the conversation.
@@ -164,12 +165,15 @@ def _write_sft_blocks(blocks, out_path):
 
 def parse_args():
     parser = argparse.ArgumentParser(
-        description="Pretokenize jsonl data into packed parquet shards."
+        description="Pack local JSONL or a Hugging Face dataset into Parquet shards."
     )
-    parser.add_argument(
-        "--input-dir", required=True,
-        help="Glob pattern for input .jsonl files (e.g. '/path/**/*.jsonl').",
-    )
+    inputs = parser.add_mutually_exclusive_group(required=True)
+    inputs.add_argument("--input-dir", help="JSONL directory, file, glob or Hugging Face dataset URL")
+    inputs.add_argument("--hf-dataset", help="Hugging Face dataset ID or dataset URL")
+    parser.add_argument("--hf-config", help="Dataset configuration (default: all configurations)")
+    parser.add_argument("--hf-split", default="train")
+    parser.add_argument("--hf-revision", help="Hub branch, tag or commit (pinned on first run)")
+    parser.add_argument("--hf-limit", type=int, help="Stage at most this many rows per configuration")
     parser.add_argument(
         "--output-dir", required=True,
         help="Directory where parquet shards, state DB and logs are written.",
@@ -354,8 +358,12 @@ def eligible_rows(filename, start, end, offsets):
 def process_chunk(chunk_id, filename, start_byte, end_byte,
                   tokenizer_id, output_dir, chunk_size, write_threshold, offsets=()):
     try:
+        from transformers import AutoTokenizer
+
         tokenizer = AutoTokenizer.from_pretrained(tokenizer_id, use_fast=True)
         eos_id = tokenizer.eos_token_id
+        if eos_id is None:
+            raise ValueError(f"{tokenizer_id} has no EOS token configured")
 
         local_buffer = []
         global_blocks = []
@@ -529,6 +537,76 @@ def get_tokenizer_sft(args):
     return get_tokenizer(args.tokenizer, architectures=args.architectures)
 
 
+def hub_inputs(args):
+    """Stage immutable JSONL files for byte-range workers and leakage indexing."""
+    from datasets import get_dataset_config_names, load_dataset
+    from huggingface_hub import dataset_info
+    from huggingface_hub.utils import validate_repo_id
+
+    repo = (args.hf_dataset if args.hf_dataset is not None else args.input_dir)
+    repo = repo.removeprefix("https://huggingface.co/datasets/").rstrip("/")
+    validate_repo_id(repo)
+    root = Path(args.output_dir).resolve() / ".hub"
+    root.mkdir(exist_ok=True)
+    manifest = root / "source.json"
+    source = dict(repo=repo, revision=args.hf_revision, config=args.hf_config,
+                  split=args.hf_split, mode=args.mode, limit=args.hf_limit)
+    if manifest.exists():
+        saved = orjson.loads(manifest.read_bytes())
+        if saved["source"] != source:
+            raise ValueError("Hub input changed. Use a fresh --output-dir.")
+    else:
+        sha = dataset_info(repo, revision=args.hf_revision).sha
+        configs = [args.hf_config] if args.hf_config else get_dataset_config_names(repo, revision=sha)
+        saved = dict(source=source, sha=sha, configs=configs)
+        tmp = manifest.with_suffix(".tmp")
+        tmp.write_bytes(orjson.dumps(saved))
+        tmp.replace(manifest)
+
+    paths = []
+    for i, config in enumerate(saved["configs"]):
+        path = root / f"source-{i}.jsonl"
+        paths.append(str(path))
+        if path.exists():
+            continue
+        logger.info("Streaming %s@%s config=%s split=%s", repo, saved["sha"], config, args.hf_split)
+        rows = load_dataset(repo, config, split=args.hf_split, revision=saved["sha"], streaming=True)
+        tmp = path.with_suffix(".tmp")
+        with tmp.open("wb") as out:
+            for row in tqdm(itertools.islice(rows, args.hf_limit), desc=config, unit=" rows"):
+                if args.mode == "pretrain":
+                    if not isinstance(row.get("text"), str):
+                        raise ValueError(f"{repo}/{config} requires a string text field")
+                    doc = {"text": row["text"]}
+                else:
+                    messages = sharegpt_to_messages(row)
+                    if not messages:
+                        raise ValueError(f"{repo}/{config} requires messages or ShareGPT conversations")
+                    doc = {"messages": messages}
+                out.write(orjson.dumps(doc, option=orjson.OPT_APPEND_NEWLINE))
+            if not out.tell():
+                raise ValueError(f"Empty split for {repo}/{config}")
+        tmp.replace(path)
+    return paths
+
+
+def input_files(args):
+    if args.hf_dataset is not None or args.input_dir.startswith("https://huggingface.co/datasets/"):
+        if args.ignore:
+            raise ValueError("--ignore applies to local files only")
+        return hub_inputs(args)
+    if args.hf_config or args.hf_revision or args.hf_limit or args.hf_split != "train":
+        raise ValueError("Hub options require --hf-dataset")
+    pattern = args.input_dir
+    if os.path.isdir(pattern):
+        pattern = os.path.join(pattern, "**", "*.jsonl")
+    files = sorted(f for f in glob.glob(pattern, recursive=True)
+                   if os.path.isfile(f) and not any(ignore in f for ignore in args.ignore))
+    if not files and not (args.leakage_index and glob.glob(os.path.join(args.output_dir, "*.parquet"))):
+        raise FileNotFoundError(f"No input files found matching {pattern}")
+    return files
+
+
 def main():
     args = parse_args()
     if args.chunk_size < 1 or args.seq_len < 2 or args.write_threshold < 1 or args.pack_chunk_size < 1:
@@ -555,9 +633,9 @@ def main():
     init_db(db_path)
     logger.info("Starting Tokenization Pipeline")
 
-    # Use recursive globbing to find all jsonl files in subdirectories
-    all_filename = glob.glob(args.input_dir, recursive=True)
-    all_filename = [f for f in all_filename if not any(ignore in f for ignore in args.ignore)]
+    if args.hf_limit is not None and args.hf_limit < 1:
+        raise ValueError("--hf-limit must be positive")
+    all_filename = input_files(args)
 
     offsets = {}
     if args.leakage_index:

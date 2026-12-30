@@ -12,7 +12,7 @@ import os
 
 os.environ["PYTORCH_ALLOC_CONF"] = "expandable_segments:True"
 # Persistent torch.compile cache — avoids recompiling on every restart
-os.environ.setdefault("TORCHINDUCTOR_CACHE_DIR", os.path.join(os.path.expanduser("~"), ".cache", "nanollm", "inductor"))
+os.environ.setdefault("TORCHINDUCTOR_CACHE_DIR", os.path.join(os.getenv("NANOLLM_CACHE_DIR") or os.path.expanduser("~/.cache/nanollm"), "inductor"))
 import argparse
 import gc
 import json
@@ -68,7 +68,7 @@ from nanollm.dataloader import (
 )
 from nanovllm import EngineConfig, LLMEngine, SamplingParams
 from nanollm.report import get_report
-from nanollm.flash_attention import HAS_FA3
+from nanollm.flash_attention import report_training_attention
 from nanollm.models.inkling import InklingConfig, InklingModel
 from nanollm.loss_eval import evaluate_loss
 from nanollm.models.qwen import Linear, Qwen3_5Model
@@ -132,7 +132,7 @@ parser.add_argument("--profile-module", action="append", default=[], metavar="LA
 parser.add_argument("--perf", action="store_true", help="write per-rank performance metrics under the model checkpoint directory")
 parser.add_argument("--profile-start-step", type=int, help="first zero-based optimizer step to capture with Nsight Systems")
 parser.add_argument("--profile-steps", type=int, default=5, help="number of consecutive steps to capture with --profile-start-step")
-parser.add_argument("--no-compile", action="store_true", help="disable torch.compile (useful for debugging or unsupported hardware)")
+parser.add_argument("--no-compile", action="store_true", help="disable model compilation (useful for debugging or unsupported hardware)")
 parser.add_argument("--logit-softcap", type=float, default=0.0, help="tanh softcap applied before cross-entropy loss (0 uses the model default)")
 parser.add_argument("--stage-from-tag", help="load weights, optimizer and step from another base tag, starting a new dataset and validation history")
 parser.add_argument("--resume-from-step", type=int, default=-1, help="resume training from this step (-1 = disable)")
@@ -207,7 +207,7 @@ synchronize = torch.cuda.synchronize if device_type == "cuda" else lambda: None
 get_current_memory = torch.cuda.memory_allocated if device_type == "cuda" else lambda: 0
 get_max_memory = torch.cuda.max_memory_allocated if device_type == "cuda" else lambda: 0
 if device_type == "cuda":
-    gpu_device_name = torch.cuda.get_device_name(0)
+    gpu_device_name = torch.cuda.get_device_name(device)
     gpu_peak_flops = get_peak_flops(gpu_device_name)
     print0(f"GPU: {gpu_device_name} | Peak FLOPS (BF16): {gpu_peak_flops:.2e}")
 else:
@@ -233,22 +233,6 @@ else:
     # Use "step" as the primary x-axis for every metric panel
     wandb.define_metric("step")
     wandb.define_metric("*", step_metric="step")
-
-# Flash Attention status
-from nanollm.flash_attention import USE_FA3
-
-using_fa3 = USE_FA3
-if using_fa3:
-    print0("✓ Using Flash Attention 3 (Hopper GPU detected), efficient, new and awesome.")
-else:
-    print0("!" * 80)
-    if HAS_FA3 and COMPUTE_DTYPE != torch.bfloat16:
-        print0(f"WARNING: Flash Attention 3 only supports bf16, but COMPUTE_DTYPE={COMPUTE_DTYPE}. Using PyTorch SDPA fallback")
-    else:
-        print0("WARNING: Flash Attention 3 not available, using PyTorch SDPA fallback")
-    print0("WARNING: Training will be less efficient without FA3")
-
-    print0("!" * 80)
 
 # -----------------------------------------------------------------------------
 # Initialize the Model
@@ -331,7 +315,8 @@ if args.inkling_sdpa:
         parser.error("--inkling-sdpa requires --inkling")
     for block in model.transformer.h:
         block.attn.use_sdpa = True
-    print0("Inkling SDPA attention enabled")
+
+report_training_attention(model, device)
 
 # Gradient checkpointing (must be set before torch.compile)
 if args.gradient_checkpointing:
@@ -460,7 +445,7 @@ def disable_fp8(model):
 
 orig_model = model # original, uncompiled model, for saving raw model state_dict and for inference/evaluation (because the shapes may change shape)
 if args.no_compile:
-    print0("torch.compile disabled (--no-compile flag set)")
+    print0("Model compilation disabled (--no-compile). Optimizer kernels compile separately.")
 else:
     model = torch.compile(model, dynamic=False) # the inputs to model will never change shape so dynamic=False is safe
 if args.wandb_watch and not use_dummy_wandb:
@@ -489,7 +474,7 @@ total_batch_size = args.total_batch_size
 batch_lr_scale = 1.0  # manual mode: no implicit LR scaling
 weight_decay_scaled = args.weight_decay  # manual mode: no implicit WD scaling
 
-print0("Using manual training config (continued pretraining mode, scaling laws disabled).")
+print0("Using manual training config (scaling laws disabled).")
 print0(f"Configured total batch size: {total_batch_size:,} tokens")
 print0(f"Configured LRs: embedding={args.embedding_lr}, unembedding={args.unembedding_lr}, matrix={args.matrix_lr}, scalar={args.scalar_lr}")
 print0(f"Configured weight decay: {weight_decay_scaled}")
@@ -965,14 +950,13 @@ while True:
     tok_per_sec = int(total_batch_size / dt)
     flops_per_sec = num_flops_per_token * total_batch_size / dt
     mfu = 100 * flops_per_sec / (gpu_peak_flops * ddp_world_size)
-    if step > 10:
-        total_training_time += dt # only count the time after the first 10 steps
+    total_training_time += dt
     eta_str = f" | eta: {eta_seconds/60:.1f}m"
     epoch = f"ep{dataloader_state_dict['epoch']} pq{dataloader_state_dict['pq_idx']} rg{dataloader_state_dict['rg_idx']}"
     current_memory_gib = get_current_memory() / (1024**3)
     peak_memory_gib = get_max_memory() / (1024**3)
     if not args.wandb_only_metrics:
-        print0(f"step {step:05d}/{num_iterations:05d} ({pct_done:.2f}%) | loss: {train_loss_f:.6f} | loss_ema: {debiased_smooth_loss:.6f} | lrm: {lrm:.2f} | dt: {dt * 1000:.2f}ms | tok/sec: {tok_per_sec:,} | bf16_mfu: {mfu:.2f}% | memory: {current_memory_gib:.2f}/{peak_memory_gib:.2f} GiB | epoch: {epoch} | total time: {total_training_time/60:.2f}m{eta_str}")
+        print0(f"step {completed:05d}/{num_iterations:05d} ({pct_done:.2f}%) | loss: {train_loss_f:.6f} | loss_ema: {debiased_smooth_loss:.6f} | lrm: {lrm:.2f} | dt: {dt * 1000:.2f}ms | tok/sec: {tok_per_sec:,} | bf16_mfu: {mfu:.2f}% | memory: {current_memory_gib:.2f}/{peak_memory_gib:.2f} GiB | epoch: {epoch} | total time: {total_training_time/60:.2f}m{eta_str}")
     if timing_enabled:
         phase_ms = {
             category: sum(start.elapsed_time(end) for start, end in pairs)
@@ -1061,7 +1045,7 @@ if perf:
 
 # print a few more stats
 print0(f"Peak memory usage: {get_max_memory() / 1024 / 1024:.2f}MiB")
-print0(f"Total training time: {total_training_time/60:.2f}m")
+print0(f"Training updates took {total_training_time:.2f}s")
 if val_loss is not None:
     print0(f"Minimum validation loss: {min_val_loss:.6f}")
 

@@ -386,3 +386,30 @@ if __name__ == "__main__":
     print()
 
     pytest.main([__file__, "-v", "-s"])
+
+
+def test_backend_status_tracks_selection(monkeypatch):
+    cuda = torch.device("cuda")
+    monkeypatch.setattr(fa_module, "HAS_FA3", True)
+    monkeypatch.setattr(fa_module, "USE_FA3", False)
+    monkeypatch.setattr(fa_module, "COMPUTE_DTYPE", torch.float32)
+    status = fa_module.full_attention_status(cuda)
+    assert "SDPA" in status and "float32" in status
+    monkeypatch.setattr(fa_module, "USE_FA3", True)
+    assert "FlashAttention 3" in fa_module.full_attention_status(cuda)
+    assert "SDPA" in fa_module.full_attention_status(torch.device("cpu"))
+
+
+def test_fa3_detection_explains_fallback(monkeypatch):
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda: (8, 9))
+    kernel, reason = fa_module._load_flash_attention_3()
+    assert kernel is None and "SM89" in reason
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda: (9, 0))
+
+    def unavailable(name):
+        raise ImportError("missing binding")
+
+    monkeypatch.setattr(fa_module, "get_kernel", unavailable)
+    kernel, reason = fa_module._load_flash_attention_3()
+    assert kernel is None and "missing binding" in reason

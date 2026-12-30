@@ -20,6 +20,7 @@ from nanollm.checkpoint_manager import (
     prune_checkpoints,
     save_checkpoint,
 )
+from nanollm.flash_attention import report_training_attention
 from nanollm.common import (
     COMPUTE_DTYPE,
     DummyWandb,
@@ -213,6 +214,7 @@ def train(args, ddp, rank, world_size, device):
     dataset = dataset.select_columns([args.prompt_column]).shuffle(seed=args.seed)
     remote = bool(args.teacher_vllm_url)
     student, tokenizer, meta = load_native_model(*model_args(args), device, **args.model_kwargs)
+    report_training_attention(student, device)
     student.float()
     if args.gradient_checkpointing:
         student.enable_gradient_checkpointing()

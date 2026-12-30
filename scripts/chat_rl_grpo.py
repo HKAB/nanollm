@@ -108,7 +108,7 @@ def policy_terms(logits, targets, advantages, old_logprobs, *, ratio_level="sequ
     return -objective.masked_fill(~mask.any(-1), 0), entropy
 
 def main():
-    os.environ.setdefault("TORCHINDUCTOR_CACHE_DIR", os.path.expanduser("~/.cache/nanollm/inductor"))
+    os.environ.setdefault("TORCHINDUCTOR_CACHE_DIR", os.path.join(os.getenv("NANOLLM_CACHE_DIR") or os.path.expanduser("~/.cache/nanollm"), "inductor"))
     from torch._inductor import config as inductor_config
 
     inductor_config.fx_graph_cache = True
@@ -274,6 +274,10 @@ def main():
         model, tokenizer, meta = load_model(
             args.model_source or "sft", device, phase="eval", model_tag=args.model_tag, step=args.model_step,
         )
+
+    if not use_transformers:
+        from nanollm.flash_attention import report_training_attention
+        report_training_attention(model, device)
 
     # Behavior logprobs stay fixed while the same weights move from rollout to training.
     if ifbench or args.hf_model:

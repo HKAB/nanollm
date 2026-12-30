@@ -95,7 +95,7 @@ def test_pretokenize_migrates_original_index_and_resumes(tmp_path, monkeypatch):
             token = {"first": 1, "second": 2, BENCHMARK["task"][0]["query"]: 9}[text]
             return SimpleNamespace(input_ids=[token, token])
 
-    monkeypatch.setattr(pretokenize.AutoTokenizer, "from_pretrained", lambda *a, **kw: Tokenizer())
+    monkeypatch.setattr("transformers.AutoTokenizer.from_pretrained", lambda *a, **kw: Tokenizer())
     real_scan = scanner.scan_files
 
     def scan_only_new(entries, *args):

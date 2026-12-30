@@ -29,20 +29,20 @@ from nanollm.common import COMPUTE_DTYPE
 def _load_flash_attention_3():
     """Try to load Flash Attention 3 (requires Hopper GPU, sm90)."""
     if not torch.cuda.is_available():
-        return None
+        return None, "FA3 requires CUDA"
     try:
-        major, _ = torch.cuda.get_device_capability()
+        major, minor = torch.cuda.get_device_capability()
         # FA3 kernels are compiled for Hopper (sm90) only
         # Ada (sm89), Blackwell (sm100) need SDPA fallback until FA3 is recompiled
-        if major != 9:
-            return None
+        if (major, minor) != (9, 0):
+            return None, f"FA3 kernel requires SM90, detected SM{major}{minor}"
         os.environ["HF_HUB_DISABLE_PROGRESS_BARS"] = "1"
-        return get_kernel('varunneal/flash-attention-3').flash_attn_interface
-    except Exception:
-        return None
+        return get_kernel('varunneal/flash-attention-3').flash_attn_interface, None
+    except Exception as exc:
+        return None, f"FA3 kernel load failed: {type(exc).__name__}: {exc}"
 
 
-_fa3 = _load_flash_attention_3()
+_fa3, _fa3_reason = _load_flash_attention_3()
 HAS_FA3 = _fa3 is not None
 
 
@@ -86,6 +86,45 @@ def _resolve_use_fa3():
     return False
 
 USE_FA3 = _resolve_use_fa3()
+
+
+def full_attention_status(device):
+    if device.type != "cuda":
+        reason = f"FA3 requires CUDA, selected {device.type}"
+    elif USE_FA3:
+        return "FlashAttention 3 (FA3)"
+    elif not HAS_FA3:
+        reason = _fa3_reason
+    elif COMPUTE_DTYPE != torch.bfloat16:
+        reason = f"FA3 disabled for {COMPUTE_DTYPE}, this project selects it for bfloat16"
+    else:
+        reason = "FA3 disabled by override"
+    return f"PyTorch SDPA ({reason})"
+
+
+def report_training_attention(model, device, *, packed=False):
+    """Report native training paths after the model and its options are resolved."""
+    from nanollm.common import print0
+    from nanollm.models import ling, qwen
+    from nanollm.models.inkling import InklingAttention
+
+    modules = {type(m): m for m in model.modules()}
+    if InklingAttention in modules:
+        backend = "PyTorch SDPA" if modules[InklingAttention].use_sdpa else "tiled PyTorch"
+        print0(f"Inkling attention backend: {backend}")
+    if qwen.GroupedQueryAttention in modules or ling.MultiLatentAttention in modules:
+        print0(f"Full attention backend: {full_attention_status(device)}")
+        if packed and not (USE_FA3 and device.type == "cuda"):
+            print0("Packed SDPA builds a quadratic mask over all tokens in the microbatch.")
+    if ling.KimiDeltaAttention in modules:
+        use_fla = ling.HAS_FLA_KDA and device.type == "cuda"
+        print0("Ling linear attention backend: " + ("FlashLinearAttention KDA" if use_fla else "PyTorch KDA"))
+    if qwen.Qwen3_5GatedDeltaNet in modules:
+        use_fla = qwen.HAS_FLA and device.type == "cuda"
+        print0("Qwen linear attention backend: " + ("FlashLinearAttention" if use_fla else "PyTorch"))
+        if packed and not (use_fla and qwen.HAS_FLA_CONV):
+            raise RuntimeError("Packed Qwen SFT requires CUDA and FLA gated_delta_rule and causal_conv1d. "
+                               "Install flash-linear-attention in the training environment.")
 
 
 # =============================================================================

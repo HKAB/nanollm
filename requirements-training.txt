@@ -1,0 +1,8 @@
+# Install with requirements.txt on CUDA training hosts.
+flash-linear-attention==0.5.2
+liger-kernel==0.8.7
+# Vietnamese IFBench checker imports
+absl-py
+emoji
+immutabledict
+langdetect

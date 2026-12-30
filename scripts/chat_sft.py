@@ -7,7 +7,7 @@ import os
 import sys
 
 os.environ["PYTORCH_ALLOC_CONF"] = "expandable_segments:True"
-os.environ.setdefault("TORCHINDUCTOR_CACHE_DIR", os.path.join(os.path.expanduser("~"), ".cache", "nanollm", "inductor"))
+os.environ.setdefault("TORCHINDUCTOR_CACHE_DIR", os.path.join(os.getenv("NANOLLM_CACHE_DIR") or os.path.expanduser("~/.cache/nanollm"), "inductor"))
 import time
 
 import torch
@@ -38,7 +38,7 @@ from nanollm.common import (
 )
 from nanollm.dataloader import sft_pretokenized_loader
 from nanovllm import EngineConfig, LLMEngine, SamplingParams
-from nanollm.flash_attention import HAS_FA3
+from nanollm.flash_attention import report_training_attention
 from nanollm.loss_eval import evaluate_loss
 from nanollm.sft.core import evaluate_direct, prepare_core
 from nanollm.sft.training import backward_update, benchmark, finish_update, update_batches
@@ -120,7 +120,7 @@ parser.add_argument(
     default=-1,
     help="save checkpoints every N steps (-1 = only at end)",
 )
-parser.add_argument("--no-compile", action="store_true", help="disable torch.compile")
+parser.add_argument("--no-compile", action="store_true", help="disable model compilation")
 add_checkpoint_retention_arg(parser)
 args = parser.parse_args()
 if args.benchmark_steps < 0 or (not args.benchmark_steps and (args.num_iterations <= 0 or not args.dataset_root)):
@@ -145,7 +145,7 @@ synchronize = torch.cuda.synchronize if device_type == "cuda" else lambda: None
 get_current_memory = torch.cuda.memory_allocated if device_type == "cuda" else lambda: 0
 get_max_memory = torch.cuda.max_memory_allocated if device_type == "cuda" else lambda: 0
 if device_type == "cuda":
-    gpu_device_name = torch.cuda.get_device_name(0)
+    gpu_device_name = torch.cuda.get_device_name(device)
     gpu_peak_flops = get_peak_flops(gpu_device_name)
     print0(f"GPU: {gpu_device_name} | Peak FLOPS (BF16): {gpu_peak_flops:.2e}")
 else:
@@ -154,11 +154,10 @@ else:
 use_dummy_wandb = args.run == "dummy" or not master_process
 wandb_run = DummyWandb() if use_dummy_wandb else wandb.init(project="nanollm-sft", name=args.run, config=user_config)
 
-if not HAS_FA3:
-    print0("WARNING: Flash Attention 3 not available, using PyTorch SDPA fallback. Training will be less efficient.")
-
 # Load model + tokenizer
 model, tokenizer, meta = load_model("base", device, phase="train", model_tag=args.model_tag, step=args.model_step)
+
+report_training_attention(model, device, packed=bool(args.dataset_root))
 
 # Inherit hyperparameters from pretrained checkpoint where not explicitly set
 pretrain_user_config = meta.get("user_config", {})
@@ -197,17 +196,12 @@ if args.assistant_only_lm_head or args.check_projection:
     model.assistant_only_lm_head = args.assistant_only_lm_head
 print0(f"Assistant-only LM head: {args.assistant_only_lm_head}")
 orig_model = model
-if not args.no_compile:
-    print0("!" * 80)
-    print0("WARNING: Packed SFT uses per-batch-varying cu_seqlens for block-diagonal")
-    print0("attention, which is incompatible with torch.compile(dynamic=False). Forcing")
-    print0("--no-compile. (Revisit dynamic=True once training is confirmed working.)")
-    print0("!" * 80)
-    args.no_compile = True
 if args.no_compile:
-    print0("torch.compile disabled (--no-compile flag set)")
+    print0("Model compilation disabled (--no-compile). Optimizer kernels compile separately.")
 else:
-    model = torch.compile(model, dynamic=False)
+    print0("Model compilation disabled for variable packed segment lengths. Optimizer kernels compile separately.")
+    args.no_compile = True
+
 model_config_kwargs = meta.get("model_config", {})
 _flops_global_batch = args.device_batch_size * ddp_world_size
 num_flops_per_token = model.estimate_flops(_flops_global_batch, args.max_seq_len) / (_flops_global_batch * args.max_seq_len)
@@ -468,7 +462,7 @@ while True:
                 "max_seq_len": args.max_seq_len,
                 "total_batch_size": args.total_batch_size,
                 "loop_state": {
-                    "min_val_loss": min_val_loss,
+                    "min_val_loss": min_val_loss if last_val_loss is not None else None,
                     "smooth_loss": smooth_loss,
                     "total_train_time": total_train_time,
                 },
@@ -590,8 +584,7 @@ while True:
     tok_per_sec = int(args.total_batch_size / dt)
     flops_per_sec = num_flops_per_token * args.total_batch_size / dt
     mfu = 100 * flops_per_sec / (gpu_peak_flops * ddp_world_size)
-    if step > 10:
-        total_train_time += dt
+    total_train_time += dt
     current_memory_gib = get_current_memory() / (1024**3)
     peak_memory_gib = get_max_memory() / (1024**3)
     wall_elapsed = time.monotonic() - updates_started
@@ -622,8 +615,9 @@ while True:
 
 # final stats
 print0(f"Peak memory: {get_max_memory() / 1024 / 1024:.1f} MiB")
-print0(f"Total training time: {total_train_time/60:.1f}m")
-print0(f"Min val loss: {min_val_loss:.4f}")
+print0(f"Training updates took {total_train_time:.2f}s")
+if last_val_loss is not None:
+    print0(f"Min val loss: {min_val_loss:.4f}")
 
 from nanollm.report import get_report
 
@@ -631,7 +625,7 @@ get_report().log(section="SFT", data=[
     user_config,
     {"num_iterations": step, "ddp_world_size": ddp_world_size},
     {
-        "min_val_loss": min_val_loss,
+        "min_val_loss": min_val_loss if last_val_loss is not None else None,
         "final_val_loss": last_val_loss,
         "Direct CORE": last_direct,
         "ChatCORE": last_chatcore,

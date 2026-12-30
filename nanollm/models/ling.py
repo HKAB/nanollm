@@ -585,9 +585,6 @@ class KimiDeltaAttention(nn.Module):
         self.b_proj = Linear(cfg.emb_dim, cfg.n_heads, bias=False)
         self.o_norm = RMSNormGated(cfg.head_dim, cfg.rms_norm_eps)
         self.o_proj = Linear(size, cfg.emb_dim, bias=False)
-        if layer_idx == 0:
-            backend = "FlashLinearAttention KDA" if HAS_FLA_KDA else "pure PyTorch KDA"
-            print0(f"Ling linear attention backend: {backend}")
 
     def _project_gate(self, x, output_gate=False):
         if self.cfg.no_kda_lora:
@@ -762,7 +759,7 @@ class Ling3Model(nn.Module):
                 )
                 for reduction in ("mean", "sum", "none")
             })
-        print0(f"Ling linear cross entropy backend: {backend}")
+        print0(f"{type(self).__name__} linear cross entropy backend: {backend}")
 
     @torch.no_grad()
     def prepare_for_checkpoint_load(self):

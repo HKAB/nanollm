@@ -348,7 +348,7 @@ def torch_chunk_gated_delta_rule(query, key, value, g, beta, chunk_size=64, init
     assert cu_seqlens is None, (
         "Packed/block-diagonal SFT requires FlashLinearAttention (fla) for cu_seqlens "
         "support; the pure-PyTorch gated-delta-rule fallback cannot reset state at "
-        "segment boundaries. Install fla or disable --pretokenized."
+        "segment boundaries. Install flash-linear-attention."
     )
     initial_dtype = query.dtype
     if use_qk_l2norm_in_kernel:
@@ -479,9 +479,6 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         else:
             self.chunk_gated_delta_rule = torch_chunk_gated_delta_rule
             self.recurrent_gated_delta_rule = torch_recurrent_gated_delta_rule
-        if layer_idx == 0:
-            backend = "FlashLinearAttention (fla)" if HAS_FLA else "pure PyTorch (fla not installed)"
-            print0(f"Linear attention backend: {backend}")
 
         self.in_proj_qkv = Linear(self.hidden_size, self.key_dim * 2 + self.value_dim, bias=False)
         self.in_proj_z = Linear(self.hidden_size, self.value_dim, bias=False)
