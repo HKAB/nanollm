@@ -1,86 +1,110 @@
-# Measuring training speed
+# Compare model training speed
 
-The [front-page baseline](../README.md#speed-baseline) measures how fast the trainer processes packed tokens, including the optimizer update. It excludes data preparation, evaluation, generation, and checkpoint writes. For SFT this counts all input positions, including prompts and padding. Only assistant replies contribute to the training loss.
+The [model table](../README.md#speed-baseline) covers every launcher in [bash/pretrain](../bash/pretrain). Each row measures a separate model training on documents. The MA variants use the Gemma 4 vocabulary. Inkling 2 starts from scratch. The other recipes load pretrained weights.
 
-## Reference run
+## What we measured
 
-One NVIDIA H100 80 GB HBM3 trained Qwen3.5-0.8B-Base in BF16 on [revision e1c52ea](https://github.com/HKAB/nanollm/commit/e1c52ea757ba803070d2906022abac55a01a8643). The environment used Python 3.10, PyTorch 2.9.1+cu128, FlashAttention 3, Flash Linear Attention 0.5.0, and Liger 0.8.2. Model compilation was disabled. Optimizer kernels compiled separately.
+- One NVIDIA H100 80 GB HBM3 per run. Python 3.10.12, PyTorch 2.9.1 with CUDA 12.8, BF16, and Triton 3.5.1 on [revision a26f07f](https://github.com/HKAB/nanollm/commit/a26f07f14dd203e3778aadfea8e59cc02a5cd76f).
+- The first 8,192 documents from [Open Vietnamese Pretrain, Vietnamese Wikipedia](https://huggingface.co/datasets/hkab/open-vietnamese-pretrain/blob/04b718935bfe286ccc1a2bb469a4c3bee2ce6275/data/vi_wiki/vi-finewiki-082025-00000.parquet). Each recipe uses its own tokenizer.
+- Two sequences of 2,048 tokens per optimizer update, with no gradient accumulation. Model compilation is disabled. Optimizer kernels compile separately.
+- We retain each recipe’s attention, loss, and activation checkpointing settings and use a 10-step learning rate warmup. We disable evaluation and sampling. We measure synchronized updates with `--perf`, excluding data preparation and checkpoint writes.
+- We ignore the first 10 updates and time the next 50. Throughput equals **204,800 tokens divided by the total measured seconds**. [Raw update times in milliseconds](baseline.csv) include the warmup rows.
 
-Each stage ran 60 updates of two 2,048-token sequences. We discarded the first 10 updates to let kernels warm up. The remaining 50 updates processed 204,800 tokens per stage. Throughput is that total divided by the sum of the logged update times.
+## Results
 
-| Stage | Timed updates | Time | Tokens/s |
+| Recipe | Time for 50 updates | Tokens/s | Peak GPU allocation |
 | --- | ---: | ---: | ---: |
-| Continued pretraining | 50 | 23.825 s | 8,596 |
-| Packed supervised fine-tuning | 50 | 23.111 s | 8,862 |
+| qwen | 23.561 s | 8,692 | 17.71 GiB |
+| qwen-ma | 40.032 s | 5,116 | 17.96 GiB |
+| ling | 159.373 s | 1,285 | 47.23 GiB |
+| ling-ma | 173.257 s | 1,182 | 49.61 GiB |
+| inkling2 | 33.561 s | 6,102 | 39.50 GiB |
 
-See the [per-update timings](baseline.csv) for all 60 updates, including warmup. This is one run on one GPU. Expect variation across hardware, software versions, and batches. A faster run alone says nothing about answer quality.
+Peak allocation is the maximum memory allocated by PyTorch during any of the 60 updates. The stock Ling launcher also records phase timings on every step. Two jobs shared the node on separate GPUs, so host load may affect the numbers.
 
-## Repeat the run
+The reference environment used Flash Linear Attention 0.5.0 and Liger Kernel 0.8.2. These versions differ from the installation guide’s training pins. Qwen and Qwen-MA used FlashAttention 3, Flash Linear Attention, and Liger loss. Inkling 2 used PyTorch SDPA, grouped matrix multiplication, and PyTorch loss. Ling and Ling-MA used FlashAttention 3, Flash Linear Attention KDA, PyTorch expert routing, and Liger loss.
 
-Start in the repository root with the [training environment](README.md#install) active. Use Bash and one GPU. Set `QWEN_MODEL_PATH` to a local [base snapshot](https://huggingface.co/Qwen/Qwen3.5-0.8B-Base/tree/dc7cdfe2ee4154fa7e30f5b51ca41bfa40174e68). Export `PRETRAIN_FILE` and `SFT_FILE` to the downloaded Parquet files linked below.
+These are single-GPU runs. The benchmark uses the local optimizer path that skips experts with no gradients. We did not test multi-GPU performance or how unused experts are handled across ranks.
 
-- [Vietnamese Wikipedia](https://huggingface.co/datasets/hkab/open-vietnamese-pretrain/blob/04b718935bfe286ccc1a2bb469a4c3bee2ce6275/data/vi_wiki/vi-finewiki-082025-00000.parquet) supplies the first 8,192 documents.
-- [UltraData](https://huggingface.co/datasets/hkab/open-vietnamese-sft/blob/e123b9aa53b4673eae3ff978721cad5581a2f2b2/data/ultradata/train-00000.parquet) supplies the first 2,048 conversations.
+When testing an optimization, compare the same model before and after the change. Keep the packed files, starting weights, and hardware fixed. Compare loss and peak memory as well as throughput. See [profiling instructions](base-training-performance.md) to isolate expensive operations.
 
-The reference run used local copies of these releases. Splitting alternating rows into two files gives the loader separate shards for training and validation. Keep the packed files unchanged when comparing code changes.
+## Reproduce a row
+
+From the repository root, activate the [training environment](README.md#install) and set `RECIPE` to a directory name from the table. Export the required paths for that recipe. The model directories must contain the tokenizer, configuration, and weights. Tokenizer directories only need `tokenizer.json`.
+
+| Recipe | Required paths |
+| --- | --- |
+| `qwen` | `QWEN_MODEL_PATH` for [Qwen3.5-0.8B-Base](https://huggingface.co/Qwen/Qwen3.5-0.8B-Base/tree/dc7cdfe2ee4154fa7e30f5b51ca41bfa40174e68) |
+| `qwen-ma` | `QWEN_MODEL_PATH` and `GEMMA_TOKENIZER_PATH` |
+| `ling` | `LING_MODEL_PATH` for [Ling-3.0-tiny](https://huggingface.co/inclusionAI/Ling-3.0-tiny/tree/9a98e35fe1c9ee255f78dd64771c7ae15a799481) |
+| `ling-ma` | `LING_MODEL_PATH` and `GEMMA_TOKENIZER_PATH` |
+| `inkling2` | `INKLING_TOKENIZER` for [Inkling-2-Mini-Base](https://huggingface.co/thinkingmachines/Inkling-2-Mini-Base/tree/b733a3f3232b24bf3f8015d80ca16705d972d40a) |
+
+For both MA variants use the [Gemma 4 tokenizer](https://huggingface.co/google/gemma-4-E2B-it/tree/3e22461f65e89153144f8adb70e3b8c2cc9845a7). Export `PRETRAIN_FILE` pointing to the downloaded Wikipedia Parquet file above. This example alternates input rows between two shards so the trainer can reserve one for validation. Use a fresh cache directory for each run.
 
 ```bash
 set -euo pipefail
-export NPROC_PER_NODE=1 MODEL_TAG=baseline OMP_NUM_THREADS=4 WANDB_MODE=disabled
+: "${RECIPE:?Choose a recipe from the table}"
+export RECIPE PRETRAIN_FILE
 mkdir -p .cache
-NANOLLM_CACHE_DIR="$(mktemp -d "$PWD/.cache/baseline.XXXXXX")"
+NANOLLM_CACHE_DIR="$(mktemp -d "$PWD/.cache/benchmark.XXXXXX")"
 export NANOLLM_CACHE_DIR
-d="$NANOLLM_CACHE_DIR"
+export DATASET_ROOT="$NANOLLM_CACHE_DIR/data"
+export NPROC_PER_NODE=1 OMP_NUM_THREADS=4 WANDB_MODE=disabled
+export MAX_SEQ_LEN=2048 DEVICE_BATCH_SIZE=2 GRAD_ACCUM_STEPS=1 NUM_ITERATIONS=60
+export MODEL_TAG="$RECIPE"
+
 python - <<'PY'
 import os
 from pathlib import Path
-import orjson
+import pyarrow as pa
 import pyarrow.parquet as pq
+from tokenizers import Tokenizer
 
-out = Path(os.environ["NANOLLM_CACHE_DIR"])
-for mode, source, count, field in [
-    ("base", "PRETRAIN_FILE", 8192, "text"),
-    ("sft", "SFT_FILE", 2048, "messages"),
-]:
-    file = pq.ParquetFile(os.environ[source])
-    rows = next(file.iter_batches(batch_size=count, columns=[field])).to_pylist()
-    assert len(rows) == count and all(field in row for row in rows)
-    for i in range(2):
-        with (out / f"{mode}{i}.jsonl").open("wb") as stream:
-            for row in rows[i::2]:
-                stream.write(orjson.dumps(row) + b"\n")
+settings = {
+    "qwen": ("QWEN_MODEL_PATH", "<|endoftext|>"),
+    "ling": ("LING_MODEL_PATH", "<|endoftext|>"),
+    "inkling2": ("INKLING_TOKENIZER", "<|content_model_end_sampling|>"),
+    "qwen-ma": ("GEMMA_TOKENIZER_PATH", "<eos>"),
+    "ling-ma": ("GEMMA_TOKENIZER_PATH", "<eos>"),
+}
+directory, eos = settings[os.environ["RECIPE"]]
+tokenizer = Tokenizer.from_file(str(Path(os.environ[directory]) / "tokenizer.json"))
+tokenizer.no_padding()
+tokenizer.no_truncation()
+stop = tokenizer.token_to_id(eos)
+assert stop is not None, eos
+out = Path(os.environ["DATASET_ROOT"])
+out.mkdir()
+source = pq.ParquetFile(os.environ["PRETRAIN_FILE"])
+rows = next(source.iter_batches(batch_size=8192, columns=["text"])).to_pylist()
+assert len(rows) == 8192
+for i in range(2):
+    ids = []
+    for row in rows[i::2]:
+        ids.extend(tokenizer.encode(row["text"], add_special_tokens=False).ids)
+        ids.append(stop)
+    blocks = [ids[j:j+2048] for j in range(0, len(ids)-2047, 2048)]
+    table = pa.table({"input_ids": pa.array(blocks, type=pa.list_(pa.int32()))})
+    pq.write_table(table, out / f"{i}.parquet")
 PY
 
-bash bash/pretokenize/pretokenize.sh --input-dir "$d/base*.jsonl" \
-    --output-dir "$d/base" --cpu-count 1 --chunk-size 2048 --tokenizer "$QWEN_MODEL_PATH"
-bash bash/pretokenize/pretokenize_sft.sh --input-dir "$d/sft*.jsonl" \
-    --output-dir "$d/sft" --cpu-count 1 --seq-len 2049 --tokenizer "$QWEN_MODEL_PATH"
-```
-
-Run both stages in the same shell. SFT starts from the final pretraining checkpoint and restores its optimizer state.
-
-```bash
-args=(--run dummy --no-compile --num-iterations 60 --max-seq-len 2048
-      --device-batch-size 2 --total-batch-size 4096 --sample-every -1
-      --eval-every -1 --linear-cross-entropy-backend liger)
-DATASET_ROOT="$d/base" bash bash/pretrain/qwen/pretrain.sh "${args[@]}" \
-    --model-tag "$MODEL_TAG" --core-metric-every -1 --warmup-steps 10 2>&1 | tee "$d/base.log"
-DATASET_ROOT="$d/sft" bash bash/sft/qwen/sft.sh "${args[@]}" \
-    --direct-core-every -1 2>&1 | tee "$d/sft.log"
+bash "bash/pretrain/$RECIPE/pretrain.sh" \
+    --run dummy --model-tag "$RECIPE" --no-compile --num-iterations 60 \
+    --max-seq-len 2048 --device-batch-size 2 --total-batch-size 4096 \
+    --sample-every -1 --eval-every -1 --core-metric-every -1 --warmup-steps 10 --perf
 
 python - <<'PY'
-import os, re
+import json, os
 from pathlib import Path
 
-for stage in ("base", "sft"):
-    log = (Path(os.environ["NANOLLM_CACHE_DIR"]) / f"{stage}.log").read_text()
-    steps = re.findall(r"step (\d+)/0*60 .*?dt: ([\d.]+)ms", log)
-    assert [int(n) for n, _ in steps] == list(range(1, 61)), stage
-    seconds = sum(float(ms) for _, ms in steps[10:]) / 1000
-    print(f"{stage}  {seconds:.3f} s  {50 * 4096 / seconds:,.0f} tokens/s")
+root = Path(os.environ["NANOLLM_CACHE_DIR"]) / "base_checkpoints" / os.environ["RECIPE"]
+log = root / "perf/step-000000/rank-00000.jsonl"
+records = [json.loads(line) for line in log.read_text().splitlines()]
+steps = [r for r in records if r["kind"] == "step" and r["tokens"]]
+assert [r["step"] for r in steps] == list(range(60))
+measured = steps[10:]
+seconds = sum(r["update_ms"] for r in measured) / 1000
+print(f"{sum(r['tokens'] for r in measured) / seconds:,.0f} tokens/s")
 PY
 ```
-
-## Working with a coding agent
-
-Give the agent the same packed data, GPU, and starting checkpoint for each comparison. A useful first task is to ask it to [profile one slow operation](base-training-performance.md#find-expensive-model-components), change only that operation, and repeat the benchmark. Check numerical agreement, loss, and peak GPU memory alongside speed. Repeat close results before claiming a gain.

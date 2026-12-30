@@ -27,12 +27,17 @@ Train a language model on your own text, teach it how to answer questions with e
 
 ## Speed baseline
 
-Tokens are pieces of text, often a word or part of one. We measured 50 training steps per stage on one NVIDIA H100 after 10 warmup steps.
+We trained each model on the same Vietnamese documents using **one NVIDIA H100 80 GB** with PyTorch 2.9.1, CUDA 12.8, and BF16 precision. Each update processed 4,096 tokens. We timed 50 updates after 10 warmup steps.
 
-| Stage | Tokens per second |
+| Model | Training speed (tokens/s) |
 | --- | ---: |
-| Learning from documents (pretraining) | 8,596 |
-| Learning from conversations (fine-tuning) | 8,862 |
+| [Qwen3.5 0.8B](bash/pretrain/qwen/pretrain.sh) | 8,692 |
+| [Qwen-MA](bash/pretrain/qwen-ma/pretrain.sh) | 5,116 |
+| [Ling 3.0 Tiny](bash/pretrain/ling/pretrain.sh) | 1,285 |
+| [Ling-MA](bash/pretrain/ling-ma/pretrain.sh) | 1,182 |
+| [Inkling 2](bash/pretrain/inkling2/pretrain.sh) | 6,102 |
+
+A token is a small piece of text. Models split words differently, so the same document can contain a different number of tokens for each model.
 
 **Use a coding agent to make training faster.** Give it the benchmark and a concrete goal.
 
