@@ -5,7 +5,10 @@ import nanollm.optim as optim_module
 from nanollm.optim import DistMuonAdamW, MuonAdamW
 
 
-def test_muon_skips_parameters_with_none_grad(monkeypatch):
+@pytest.mark.parametrize("optimizer_cls", [MuonAdamW, DistMuonAdamW])
+def test_muon_skips_parameters_with_none_grad(monkeypatch, optimizer_cls):
+    monkeypatch.setattr(optim_module.dist, "get_world_size", lambda: 1)
+
     def fake_muon_step(
         grads, params, momentum, second_momentum,
         momentum_t, lr_t, wd_t, beta2_t, ns_steps, red_dim,
@@ -23,7 +26,7 @@ def test_muon_skips_parameters_with_none_grad(monkeypatch):
     active.grad = torch.ones_like(active)
     inactive.grad = None
     second_active.grad = torch.full_like(second_active, 2.0)
-    optimizer = MuonAdamW([{
+    optimizer = optimizer_cls([{
         "kind": "muon",
         "params": [active, inactive, second_active],
         "lr": 1e-3,
@@ -33,6 +36,7 @@ def test_muon_skips_parameters_with_none_grad(monkeypatch):
         "weight_decay": 0.1,
     }])
 
+    optimizer.initialize_state()
     optimizer.step()
 
     assert torch.equal(active, torch.ones_like(active))

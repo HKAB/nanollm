@@ -717,8 +717,12 @@ class DistMuonAdamW(MuonAdamW):
 
     @torch.no_grad()
     def step(self):
-        rank = dist.get_rank()
         world_size = dist.get_world_size()
+        if world_size == 1:
+            # torchrun also initializes a process group for a single GPU.
+            # Its state is unsharded, so use the local path that skips unrouted experts.
+            return super().step()
+        rank = dist.get_rank()
 
         # Phase 1: launch all async reduce ops
         reduce_infos: list[dict] = []
