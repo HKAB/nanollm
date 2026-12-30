@@ -28,6 +28,24 @@ These are single-GPU runs. The benchmark uses the local optimizer path that skip
 
 When testing an optimization, compare the same model before and after the change. Keep the packed files, starting weights, and hardware fixed. Compare loss and peak memory as well as throughput. See [profiling instructions](base-training-performance.md) to isolate expensive operations.
 
+## Parameter counts
+
+These are the sizes of the models in the timed runs. The trainer counts each parameter once with `sum(p.numel() for p in model.parameters())`. The totals include the entire input embedding and output tables. They exclude gradients, optimizer state, and buffers.
+
+| Recipe | Total parameters | Active per token | Input embedding | Output table |
+| --- | ---: | ---: | ---: | ---: |
+| qwen | 1,006,672,704 | 1,006,672,704 | 254,279,680 | 254,279,680 |
+| qwen-ma | 1,034,984,256 | 1,034,984,256 | 268,435,456 | 268,435,456 |
+| ling | 7,893,389,856 | 1,381,732,896 | 241,434,624 | 241,434,624 |
+| ling-ma | 8,215,826,976 | 1,704,170,016 | 402,653,184 | 402,653,184 |
+| inkling2 | 2,594,398,208 | 568,549,376 | 204,859,392 | 204,859,392 |
+
+**Active per token** is an architecture estimate. We count all non-routed weights, including the full input embedding table even though a token looks up just one row. For routed layers we count only the experts selected for one token. This convention lets us compare model sizes, but it does not measure arithmetic operations or memory traffic.
+
+- **Qwen** is dense. The source checkpoint shares the input embedding with the output projection. The [checkpoint loader](../nanollm/checkpoint_manager.py) clones the output weights, so the training model stores two independent tables. The MA variants of Qwen and Ling use a larger vocabulary, increasing both tables.
+- **Ling** has one dense layer and 23 layers that each select 8 of 128 routed experts. The shared expert stays active. Subtract `23 × (128 − 8) × 3 × 1,536 × 512` unused expert weights from each total. See [Ling routing](../nanollm/models/ling.py).
+- **Inkling 2** selects 2 of 48 experts in each of 16 stored layers. Subtract `16 × (48 − 2) × 3 × 1,024 × 896` unused expert weights. Its middle eight layers run three times. Counting those repeated uses gives **727,377,920 parameter applications per token** under the [trainer’s loop adjustment](../nanollm/models/inkling.py).
+
 ## Reproduce a row
 
 From the repository root, activate the [training environment](README.md#install) and set `RECIPE` to a directory name from the table. Export the required paths for that recipe. The model directories must contain the tokenizer, configuration, and weights. Tokenizer directories only need `tokenizer.json`.
